@@ -16,13 +16,16 @@ pub fn confirm_with_reader<R: io::BufRead>(
     prompt: &str,
     default: bool,
 ) -> Result<bool> {
-    print!("{prompt} ");
-    io::stdout().flush()?;
+    {
+        let mut stdout = io::stdout().lock();
+        write!(stdout, "{prompt} ")?;
+        stdout.flush()?;
+    }
 
     let mut input = String::new();
     if reader.read_line(&mut input)? == 0 {
         // EOF
-        println!();
+        writeln!(io::stdout().lock())?;
         return Ok(false);
     }
     let input = input.trim();

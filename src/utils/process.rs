@@ -1,12 +1,33 @@
 use anyhow::{Result, bail};
-use std::env;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
+use std::{env, ffi::OsStr};
 
-fn command(cmd: &[&str]) -> Command {
+pub fn command(cmd: &[impl AsRef<OsStr>]) -> Command {
     let (program, args) = cmd.split_first().expect("command must not be empty");
     let mut command = Command::new(program);
     command.args(args);
+    // A caller such as a Git hook can export its checkout, index and object
+    // store. Children operating on another repository must discover their own.
+    // Keep user configuration, credentials, transport options and tracing.
+    for key in [
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(key);
+    }
     command
 }
 
@@ -46,8 +67,10 @@ pub fn output_with_work_dir(cmd: &[&str], dir: impl AsRef<Path>) -> Result<Outpu
 /// Spawns an interactive shell (`$SHELL`, or `/bin/sh`) in `dir`.
 /// The exit status of the shell is not treated as an error.
 pub fn chdir(dir: impl AsRef<Path>) -> Result<()> {
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-    command(&[&shell]).current_dir(dir).status()?;
+    let shell = env::var_os("SHELL")
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    command(&[shell]).current_dir(dir).status()?;
     Ok(())
 }
 

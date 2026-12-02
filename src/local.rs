@@ -2,7 +2,6 @@ use crate::config::Config;
 use crate::utils::{chdir, confirm, expand_home, output_with_work_dir, run_with_work_dir};
 use crate::vcs::{VCSBackend, detect_vcs_from_dir};
 use anyhow::{Context, Result, bail};
-use log::error;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -48,11 +47,13 @@ fn scan_dir(root: &Path, dir: &Path) -> Result<Vec<LocalRepository>> {
 }
 
 fn walk_repositories<'a>(
-    roots: impl IntoIterator<Item = &'a String>,
+    roots: impl IntoIterator<Item = &'a Path>,
 ) -> Result<Vec<LocalRepository>> {
     let roots: BTreeSet<_> = roots
         .into_iter()
-        .map(|root| expand_home(root).with_context(|| format!("failed to expand {root}")))
+        .map(|root| {
+            expand_home(root).with_context(|| format!("failed to expand {}", root.display()))
+        })
         .collect::<Result<_>>()?;
     let mut result: Vec<LocalRepository> = Vec::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
@@ -74,6 +75,16 @@ fn walk_repositories<'a>(
             }
         }
     }
+    // Keep the innermost root during deduplication. A checkout rooted at
+    // itself has depth zero, but still needs a name for subsequent queries.
+    for (physical, i) in index {
+        let repo = &mut result[i];
+        if repo.relpath.as_os_str().is_empty()
+            && let Some(name) = repo.path.file_name().or_else(|| physical.file_name())
+        {
+            repo.relpath = PathBuf::from(name);
+        }
+    }
     Ok(result)
 }
 
@@ -88,7 +99,7 @@ fn each_repo(
     f: impl FnOnce(&[&LocalRepository]) -> Result<()>,
 ) -> Result<()> {
     let repos = match config.profile {
-        Some(profile) => walk_repositories([&config.profile(profile)?.root])?,
+        Some(profile) => walk_repositories([config.profile(profile)?.root.as_path()])?,
         None => walk_repositories(config.roots())?,
     };
     let matches = match query {
@@ -113,7 +124,11 @@ fn run_parallel(
     repos.par_iter().for_each(|repo| {
         if let Err(e) = run(repo) {
             failures.fetch_add(1, Ordering::Relaxed);
-            error!("failed to {label} {}: {e:#}", repo.path.display());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "failed to {label} {}: {e:#}",
+                repo.path.display()
+            );
         }
     });
 
@@ -176,12 +191,17 @@ pub fn remove(config: &Config<'_>, query: &str) -> Result<()> {
             bail!("{query} not found");
         }
         for repo in repos {
-            println!("{:?}", repo.path);
-            if confirm("do you want to remove this? [y/N]", false)? {
-                fs::remove_dir_all(&repo.path)?;
-                println!("removed {:?}", repo.path);
+            // Do not pass a trailing slash or a final "."/".." to recursive deletion.
+            let mut path: PathBuf = repo.path.components().collect();
+            if path.file_name().is_none() {
+                path = path.canonicalize()?;
             }
-            println!();
+            writeln!(io::stdout().lock(), "{path:?}")?;
+            if confirm("do you want to remove this? [y/N]", false)? {
+                repo.backend.remove(&path)?;
+                writeln!(io::stdout().lock(), "removed {path:?}")?;
+            }
+            writeln!(io::stdout().lock())?;
         }
         Ok(())
     })
@@ -194,14 +214,24 @@ pub fn each_exec(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
         };
         if config.dry_run {
             for repo in repos {
-                println!("{} : dry-run {:?} ", repo.path.display(), cmd);
+                writeln!(
+                    io::stdout().lock(),
+                    "{} : dry-run {:?} ",
+                    repo.path.display(),
+                    cmd
+                )?;
             }
             Ok(())
         } else {
             // Standard streams are inherited, so that the output is shown live
             // and interactive commands keep working.
             run_parallel(repos, "exec", |repo| {
-                println!("{} : exec {:?} ", repo.path.display(), cmd);
+                writeln!(
+                    io::stdout().lock(),
+                    "{} : exec {:?} ",
+                    repo.path.display(),
+                    cmd
+                )?;
                 run_with_work_dir(cmd, &repo.path)
             })
         }
@@ -354,11 +384,7 @@ mod tests {
         create_dir_all(hidden.join("secret/.git")).unwrap();
         create_dir_all(work.join("proj/.git")).unwrap();
 
-        let roots: Vec<String> = [&outer, &hidden, &work]
-            .iter()
-            .map(|p| p.to_str().unwrap().to_owned())
-            .collect();
-        let repos = walk_repositories(&roots).unwrap();
+        let repos = walk_repositories([outer.as_path(), hidden.as_path(), work.as_path()]).unwrap();
 
         let mut relpaths: Vec<&str> = repos.iter().map(|r| r.relpath.to_str().unwrap()).collect();
         relpaths.sort_unstable();

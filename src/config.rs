@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 use toml::from_str;
 
@@ -13,23 +13,22 @@ pub struct Config<'a> {
     pub profile: Option<&'a str>,
     pub each_cmd: Option<&'a Vec<&'a str>>,
     pub dry_run: bool,
-    pub hosts: HashMap<String, String>,
+    pub hosts: HashMap<String, PathBuf>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct RepositoryConfig {
     #[serde(default = "default_root")]
-    pub root: String,
+    pub root: PathBuf,
     #[serde(default)]
     pub hosts: Vec<String>,
 }
 
-fn default_root() -> String {
-    // `~` is expanded when the root is used.
-    env::var("RRC_ROOT")
-        .ok()
+fn default_root() -> PathBuf {
+    env::var_os("RRC_ROOT")
         .filter(|root| !root.is_empty())
-        .unwrap_or_else(|| "~/repos".to_owned())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("~/repos"))
 }
 
 impl Default for Config<'_> {
@@ -62,10 +61,10 @@ impl Default for RepositoryConfig {
 }
 
 impl Config<'_> {
-    pub fn roots(&self) -> BTreeSet<&String> {
+    pub fn roots(&self) -> BTreeSet<&Path> {
         let mut set = BTreeSet::new();
         for repo in self.repos.values() {
-            set.insert(&repo.root);
+            set.insert(repo.root.as_path());
         }
         set
     }
@@ -99,7 +98,7 @@ pub fn parse_config<'a>(explicit: Option<&Path>) -> Result<Config<'a>> {
     for repo_conf in names.into_iter().map(|name| &repos[name]) {
         let root = &repo_conf.root;
         anyhow::ensure!(
-            !root.is_empty(),
+            !root.as_os_str().is_empty(),
             "empty repository root in {}",
             path.display()
         );
@@ -123,13 +122,13 @@ mod tests {
     fn test_config_profile() {
         let mut config = Config::default();
         let repo_config = RepositoryConfig {
-            root: "/foo/bar".to_string(),
+            root: "/foo/bar".into(),
             hosts: vec!["github.com".to_string()],
         };
         config.repos.insert("test".to_string(), repo_config);
 
         let profile = config.profile("test").unwrap();
-        assert_eq!(profile.root, "/foo/bar");
+        assert_eq!(profile.root, Path::new("/foo/bar"));
 
         assert!(config.profile("invalid").is_err());
     }
@@ -141,28 +140,28 @@ mod tests {
         config.repos.insert(
             "a".to_string(),
             RepositoryConfig {
-                root: "/root1".to_string(),
+                root: "/root1".into(),
                 hosts: vec![],
             },
         );
         config.repos.insert(
             "b".to_string(),
             RepositoryConfig {
-                root: "/root2".to_string(),
+                root: "/root2".into(),
                 hosts: vec![],
             },
         );
         config.repos.insert(
             "c".to_string(),
             RepositoryConfig {
-                root: "/root1".to_string(),
+                root: "/root1".into(),
                 hosts: vec![],
             },
         );
 
         let roots = config.roots();
         assert_eq!(roots.len(), 2);
-        assert!(roots.contains(&"/root1".to_string()));
-        assert!(roots.contains(&"/root2".to_string()));
+        assert!(roots.contains(Path::new("/root1")));
+        assert!(roots.contains(Path::new("/root2")));
     }
 }

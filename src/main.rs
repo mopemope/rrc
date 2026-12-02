@@ -7,7 +7,11 @@ mod vcs;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use log::debug;
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,7 +167,7 @@ fn run() -> Result<()> {
 fn main() {
     env_logger::init();
     if let Err(err) = run() {
-        eprintln!("rrc: {err:#}");
+        let _ = writeln!(io::stderr().lock(), "rrc: {err:#}");
         std::process::exit(1);
     }
 }
