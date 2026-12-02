@@ -6,7 +6,8 @@ mod vcs;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use log::{debug, error};
+use log::debug;
+use std::{env, path::PathBuf};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,9 +17,9 @@ use log::{debug, error};
     arg_required_else_help = true
 )]
 struct Cli {
-    /// Set config file
-    #[arg(short, long, value_name = "FILE", default_value_t = config::get_config_path())]
-    config: String,
+    /// Set config file (defaults to RRC_CONFIG or ~/rrc.toml)
+    #[arg(short, long, value_name = "FILE")]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -70,9 +71,9 @@ enum Commands {
         #[arg(short, long, value_name = "profile")]
         profile: Option<String>,
 
-        /// Perform an exact match
-        #[arg(value_name = "query")]
-        exact: String,
+        /// Find repositories by fuzzy path match
+        #[arg(value_name = "query", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        query: String,
     },
     /// Remove local repositories
     Remove {
@@ -80,9 +81,9 @@ enum Commands {
         #[arg(short, long, value_name = "profile")]
         profile: Option<String>,
 
-        /// Perform an exact match
-        #[arg(value_name = "query")]
-        exact: String,
+        /// Find repositories by fuzzy path match
+        #[arg(value_name = "query", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        query: String,
     },
     /// Execute command for each local repositories
     Each {
@@ -106,10 +107,12 @@ enum Commands {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let config_path = &cli.config;
+    let config_path = cli
+        .config
+        .or_else(|| env::var_os("RRC_CONFIG").map(PathBuf::from));
 
-    let mut config = config::parse_config(config_path)?;
-    debug!("config_path {config_path} config {config:?}");
+    let mut config = config::parse_config(config_path.as_deref())?;
+    debug!("config_path {config_path:?} config {config:?}");
 
     match &cli.command {
         Commands::Get {
@@ -122,37 +125,25 @@ fn run() -> Result<()> {
             config.profile = profile.as_deref();
             for url in url {
                 debug!("repository url {url}");
-                if *update {
-                    remote::update_or_get(&config, url)?;
-                } else {
-                    remote::get(&config, url)?;
-                }
+                remote::get(&config, url, *update)?;
             }
             Ok(())
         }
         Commands::List { profile, exact } => {
             config.profile = profile.as_deref();
-            if let Some(query) = exact {
-                config.query = query.to_owned();
-            }
-            local::list(&config)
+            local::list(&config, exact.as_deref())
         }
         Commands::Update { profile, exact } => {
             config.profile = profile.as_deref();
-            if let Some(query) = exact {
-                config.query = query.to_owned();
-            }
-            local::update(&config)
+            local::update(&config, exact.as_deref())
         }
-        Commands::Look { profile, exact } => {
+        Commands::Look { profile, query } => {
             config.profile = profile.as_deref();
-            config.query = exact.to_owned();
-            local::look(&config)
+            local::look(&config, query)
         }
-        Commands::Remove { profile, exact } => {
+        Commands::Remove { profile, query } => {
             config.profile = profile.as_deref();
-            config.query = exact.to_owned();
-            local::remove(&config)
+            local::remove(&config, query)
         }
         Commands::Each {
             profile,
@@ -161,13 +152,10 @@ fn run() -> Result<()> {
             command,
         } => {
             config.profile = profile.as_deref();
-            if let Some(query) = exact {
-                config.query = query.to_owned();
-            }
             config.dry_run = *dry_run;
             let cmd: Vec<&str> = command.iter().map(String::as_str).collect();
             config.each_cmd = Some(&cmd);
-            local::each_exec(&config)
+            local::each_exec(&config, exact.as_deref())
         }
     }
 }
@@ -175,7 +163,7 @@ fn run() -> Result<()> {
 fn main() {
     env_logger::init();
     if let Err(err) = run() {
-        error!("{err:#}");
+        eprintln!("rrc: {err:#}");
         std::process::exit(1);
     }
 }

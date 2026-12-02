@@ -33,7 +33,7 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -c, --config <FILE>  Set config file [default: $HOME/rrc.toml]
+  -c, --config <FILE>  Set config file (defaults to RRC_CONFIG or ~/rrc.toml)
   -h, --help           Print help
   -V, --version        Print version
 ```
@@ -43,6 +43,11 @@ scp-like `[user@]host:user/repo`, `host/user/repo` or `user/repo` (GitHub).
 
 `update` and `each` run in parallel and exit with an error if any repository
 failed. The output of `update` is printed as one block per repository.
+`--exact` on `list`, `update` and `each` matches whole trailing path components
+such as `project`, `team/project` or `host/team/project`. The positional queries
+for `look` and `remove` support fuzzy matching. Local searches skip hidden
+directories below a configured root. Use `get -u` with the URL to update a
+hidden repository such as `org/.github`.
 `remove` asks for confirmation for each repository (default: no).
 
 The config file can also be set with `RRC_CONFIG`, and the default root with `RRC_ROOT`.

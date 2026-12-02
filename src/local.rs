@@ -1,138 +1,105 @@
 use crate::config::Config;
 use crate::utils::{chdir, confirm, expand_home, output_with_work_dir, run_with_work_dir};
-use crate::vcs::{VCSBackend, detect_vcs_from_path};
-use anyhow::{Result, bail};
-use log::{debug, error};
+use crate::vcs::{VCSBackend, detect_vcs_from_dir};
+use anyhow::{Context, Result, bail};
+use log::error;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Clone)]
-pub struct LocalRepository {
-    pub path: String,
-    pub relpath: String,
-    pub backend: VCSBackend,
+struct LocalRepository {
+    path: PathBuf,
+    relpath: PathBuf,
+    backend: VCSBackend,
 }
 
-impl Debug for LocalRepository {
-    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.debug_struct("LocalRepository")
-            .field("path", &self.path)
-            .field("backend", &self.backend)
-            .finish()
-    }
-}
-
-fn walk_repository(root: &Path, repos: &mut Vec<LocalRepository>) {
-    if let Err(e) = fs::metadata(root) {
-        error!("{e} path:{root:?}");
-        return;
-    }
-    repos.append(&mut scan_dir(root, root));
-}
-
-/// Recursively scans `dir` for repositories in parallel.
-/// Once a directory is identified as a repository, its descendants are not scanned.
-fn scan_dir(root: &Path, dir: &Path) -> Vec<LocalRepository> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            debug!("{e} path:{dir:?}");
-            return vec![];
-        }
-    };
-
+/// Recursively scans directories in parallel, pruning at the first repository.
+fn scan_dir(root: &Path, dir: &Path) -> Result<Vec<LocalRepository>> {
+    let entries = fs::read_dir(dir).with_context(|| format!("failed to scan {}", dir.display()))?;
     let mut subdirs: Vec<PathBuf> = vec![];
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
         let name = entry.file_name();
-        if let Some(backend) = name.to_str().and_then(detect_vcs_from_path) {
-            // Use std::path::Path to calculate relative path safely
-            return match (
-                dir.to_str(),
-                dir.strip_prefix(root).ok().and_then(Path::to_str),
-            ) {
-                (Some(path), Some(relpath)) => vec![LocalRepository {
-                    path: path.to_owned(),
-                    relpath: relpath.to_owned(),
-                    backend,
-                }],
-                _ => vec![],
-            };
+        if (name == ".git" || name == ".hg")
+            && let Some(backend) = detect_vcs_from_dir(dir)
+        {
+            return Ok(vec![LocalRepository {
+                path: dir.to_owned(),
+                relpath: dir.strip_prefix(root)?.to_owned(),
+                backend,
+            }]);
         }
         // Symbolic links are not followed, and hidden directories are skipped.
-        if !name.as_encoded_bytes().starts_with(b".") && entry.file_type().is_ok_and(|t| t.is_dir())
-        {
+        if !name.as_encoded_bytes().starts_with(b".") && entry.file_type()?.is_dir() {
             subdirs.push(entry.path());
         }
     }
 
     // Sort for a stable output order; `collect` keeps the order of `par_iter`.
     subdirs.sort_unstable();
-    subdirs
+    let children: Result<Vec<_>> = subdirs
         .par_iter()
-        .flat_map_iter(|subdir| scan_dir(root, subdir))
-        .collect()
+        .map(|subdir| scan_dir(root, subdir))
+        .collect();
+    Ok(children?.into_iter().flatten().collect())
 }
 
-/// Expands `~` in the given roots and removes duplicates.
-fn expand_roots<'a>(roots: impl IntoIterator<Item = &'a String>) -> BTreeSet<PathBuf> {
-    roots
+fn walk_repositories<'a>(
+    roots: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<LocalRepository>> {
+    let roots: BTreeSet<_> = roots
         .into_iter()
-        .filter_map(|root| {
-            let expanded = expand_home(root);
-            if expanded.is_none() {
-                error!("failed to expand home. path:{root:?}");
-            }
-            expanded
-        })
-        .collect()
-}
-
-fn walk_repositories<'a>(roots: impl IntoIterator<Item = &'a String>) -> Vec<LocalRepository> {
-    let mut result: Vec<LocalRepository> = vec![];
-    for root in &expand_roots(roots) {
-        walk_repository(root, &mut result);
-    }
-    dedup_repositories(result)
-}
-
-/// Removes repositories found under several nested roots. The shortest relative
-/// path (relative to the innermost root) is kept, so that matching a query
-/// behaves as if the repository was found only under that root.
-fn dedup_repositories(repos: Vec<LocalRepository>) -> Vec<LocalRepository> {
-    let mut index: HashMap<String, usize> = HashMap::with_capacity(repos.len());
-    let mut result: Vec<LocalRepository> = Vec::with_capacity(repos.len());
-    for repo in repos {
-        match index.get(&repo.path) {
-            Some(&i) => {
-                if repo.relpath.len() < result[i].relpath.len() {
-                    result[i].relpath = repo.relpath;
+        .map(|root| expand_home(root).with_context(|| format!("failed to expand {root}")))
+        .collect::<Result<_>>()?;
+    let mut result: Vec<LocalRepository> = Vec::new();
+    let mut index: HashMap<PathBuf, usize> = HashMap::new();
+    for root in roots {
+        // Use the physical root for identity, but keep the configured spelling for output.
+        let physical = match root.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            res => res.with_context(|| format!("failed to resolve {}", root.display()))?,
+        };
+        for repo in scan_dir(&root, &root)? {
+            let key = physical.join(&repo.relpath);
+            if let Some(&i) = index.get(&key) {
+                if repo.relpath.components().count() < result[i].relpath.components().count() {
+                    result[i] = repo;
                 }
-            }
-            None => {
-                index.insert(repo.path.clone(), result.len());
+            } else {
+                index.insert(key, result.len());
                 result.push(repo);
             }
         }
     }
-    result
+    Ok(result)
+}
+
+enum Query<'a> {
+    Exact(Option<&'a str>),
+    Fuzzy(&'a str),
 }
 
 fn each_repo(
     config: &Config<'_>,
-    f: impl FnOnce(&Config<'_>, &[&LocalRepository]) -> Result<()>,
+    query: Query<'_>,
+    f: impl FnOnce(&[&LocalRepository]) -> Result<()>,
 ) -> Result<()> {
     let repos = match config.profile {
-        Some(profile) => walk_repositories([&config.profile(profile)?.root]),
-        None => walk_repositories(config.roots()),
+        Some(profile) => walk_repositories([&config.profile(profile)?.root])?,
+        None => walk_repositories(config.roots())?,
     };
-    let fuzzy = FuzzyVec::from_vec(repos);
-    let repos = fuzzy.search(&config.query);
-    f(config, &repos)
+    let matches = match query {
+        Query::Exact(None) => repos.iter().collect(),
+        Query::Exact(Some(query)) => repos
+            .iter()
+            .filter(|repo| !query.is_empty() && repo.relpath.ends_with(query))
+            .collect(),
+        Query::Fuzzy(query) => fuzzy_search(&repos, query),
+    };
+    f(&matches)
 }
 
 /// Runs `run` for each repository in parallel, logging each failure.
@@ -146,7 +113,7 @@ fn run_parallel(
     repos.par_iter().for_each(|repo| {
         if let Err(e) = run(repo) {
             failures.fetch_add(1, Ordering::Relaxed);
-            error!("failed to {label} {}: {e:#}", repo.path);
+            error!("failed to {label} {}: {e:#}", repo.path.display());
         }
     });
 
@@ -167,7 +134,7 @@ fn update_repository(repo: &LocalRepository) -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    writeln!(stdout, "update {}", repo.path)?;
+    writeln!(stdout, "update {}", repo.path.display())?;
     let output = output?;
     stdout.write_all(&output.stdout)?;
     stdout.flush()?;
@@ -178,40 +145,41 @@ fn update_repository(repo: &LocalRepository) -> Result<()> {
     Ok(())
 }
 
-pub fn list(config: &Config<'_>) -> Result<()> {
-    each_repo(config, |_, repos| {
+pub fn list(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+    each_repo(config, Query::Exact(exact), |repos| {
         let mut stdout = io::BufWriter::new(io::stdout().lock());
         for repo in repos {
-            writeln!(stdout, "{}", repo.path)?;
+            stdout.write_all(repo.path.as_os_str().as_encoded_bytes())?;
+            stdout.write_all(b"\n")?;
         }
         stdout.flush()?;
         Ok(())
     })
 }
 
-pub fn update(config: &Config<'_>) -> Result<()> {
-    each_repo(config, |_, repos| {
+pub fn update(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+    each_repo(config, Query::Exact(exact), |repos| {
         run_parallel(repos, "update", update_repository)
     })
 }
 
-pub fn look(config: &Config<'_>) -> Result<()> {
-    each_repo(config, |config, repos| match repos.first() {
+pub fn look(config: &Config<'_>, query: &str) -> Result<()> {
+    each_repo(config, Query::Fuzzy(query), |repos| match repos.first() {
         Some(repo) => chdir(&repo.path),
-        None => bail!("{} not found", config.query),
+        None => bail!("{query} not found"),
     })
 }
 
-pub fn remove(config: &Config<'_>) -> Result<()> {
-    each_repo(config, |config, repos| {
+pub fn remove(config: &Config<'_>, query: &str) -> Result<()> {
+    each_repo(config, Query::Fuzzy(query), |repos| {
         if repos.is_empty() {
-            bail!("{} not found", config.query);
+            bail!("{query} not found");
         }
         for repo in repos {
-            println!("{}", repo.path);
+            println!("{:?}", repo.path);
             if confirm("do you want to remove this? [y/N]", false)? {
                 fs::remove_dir_all(&repo.path)?;
-                println!("removed {}", repo.path);
+                println!("removed {:?}", repo.path);
             }
             println!();
         }
@@ -219,47 +187,25 @@ pub fn remove(config: &Config<'_>) -> Result<()> {
     })
 }
 
-pub fn each_exec(config: &Config<'_>) -> Result<()> {
-    each_repo(config, |config, repos| {
+pub fn each_exec(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+    each_repo(config, Query::Exact(exact), |repos| {
         let Some(cmd) = config.each_cmd else {
             return Ok(());
         };
         if config.dry_run {
             for repo in repos {
-                println!("{} : dry-run {:?} ", repo.path, cmd);
+                println!("{} : dry-run {:?} ", repo.path.display(), cmd);
             }
             Ok(())
         } else {
             // Standard streams are inherited, so that the output is shown live
             // and interactive commands keep working.
             run_parallel(repos, "exec", |repo| {
-                println!("{} : exec {:?} ", repo.path, cmd);
+                println!("{} : exec {:?} ", repo.path.display(), cmd);
                 run_with_work_dir(cmd, &repo.path)
             })
         }
     })
-}
-
-///
-/// from github.com/nuta/nsh
-/// A ordered `Vec` which supports fuzzy search.
-///
-struct FuzzyVec {
-    /// The *unordered* array of a haystack.
-    entries: Vec<LocalRepository>,
-}
-
-impl FuzzyVec {
-    /// Creates a `FuzzyVec` from `entries`.
-    pub fn from_vec(entries: Vec<LocalRepository>) -> FuzzyVec {
-        FuzzyVec { entries }
-    }
-
-    /// Searches entiries for `query` in a fuzzy way and returns the result
-    /// ordered by the similarity.
-    pub fn search(&self, query: &str) -> Vec<&LocalRepository> {
-        fuzzy_search(&self.entries, query)
-    }
 }
 
 fn fuzzy_search<'a>(entries: &'a [LocalRepository], query: &str) -> Vec<&'a LocalRepository> {
@@ -286,9 +232,9 @@ fn fuzzy_search<'a>(entries: &'a [LocalRepository], query: &str) -> Vec<&'a Loca
     // Filter entries by the query.
     let mut filtered = entries
         .iter()
-        .filter(|repo| is_fuzzily_matched(&repo.relpath, query))
+        .filter(|repo| is_fuzzily_matched(&repo.relpath.to_string_lossy(), query))
         .collect::<Vec<_>>();
-    filtered.sort_by_cached_key(|entry| compute_score(&entry.relpath, query));
+    filtered.sort_by_cached_key(|entry| compute_score(&entry.relpath.to_string_lossy(), query));
     filtered
 }
 
@@ -323,39 +269,38 @@ mod tests {
         let backend = VCSBackend::GitBackend;
         let repos = vec![
             LocalRepository {
-                path: "/path/to/repo1".to_string(),
-                relpath: "repo1".to_string(),
+                path: "/path/to/repo1".into(),
+                relpath: "repo1".into(),
                 backend,
             },
             LocalRepository {
-                path: "/path/to/foo/repo2".to_string(),
-                relpath: "foo/repo1".to_string(),
+                path: "/path/to/foo/repo2".into(),
+                relpath: "foo/repo1".into(),
                 backend,
             },
             LocalRepository {
-                path: "/path/to/bar/repo3".to_string(),
-                relpath: "bar/repo3".to_string(),
+                path: "/path/to/bar/repo3".into(),
+                relpath: "bar/repo3".into(),
                 backend,
             },
         ];
-        let fuzzy = FuzzyVec::from_vec(repos);
 
         // Empty query returns all
-        assert_eq!(fuzzy.search("").len(), 3);
+        assert_eq!(fuzzy_search(&repos, "").len(), 3);
 
         // Exact match
-        let results = fuzzy.search("repo3");
+        let results = fuzzy_search(&repos, "repo3");
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].relpath, "bar/repo3");
+        assert_eq!(results[0].relpath, Path::new("bar/repo3"));
 
         // Fuzzy match
-        let results = fuzzy.search("r1");
+        let results = fuzzy_search(&repos, "r1");
         assert_eq!(results.len(), 2);
 
         // Correct order (relpath: "repo1" should be higher score than "foo/repo1")
-        let results = fuzzy.search("repo1");
+        let results = fuzzy_search(&repos, "repo1");
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].relpath, "repo1");
+        assert_eq!(results[0].relpath, Path::new("repo1"));
     }
 
     #[test]
@@ -371,13 +316,12 @@ mod tests {
         let repo2 = sub.join("repo2");
         create_dir_all(repo2.join(".git")).unwrap();
 
-        let mut repos = Vec::new();
-        walk_repository(root, &mut repos);
+        let repos = scan_dir(root, root).unwrap();
 
         assert_eq!(repos.len(), 2);
-        let paths: Vec<String> = repos.iter().map(|r| r.relpath.clone()).collect();
-        assert!(paths.contains(&"repo1".to_string()));
-        assert!(paths.contains(&"sub/repo2".to_string()));
+        let paths: Vec<PathBuf> = repos.iter().map(|r| r.relpath.clone()).collect();
+        assert!(paths.contains(&"repo1".into()));
+        assert!(paths.contains(&"sub/repo2".into()));
     }
 
     #[test]
@@ -390,14 +334,13 @@ mod tests {
         create_dir_all(root.join("repo1/nested/.git")).unwrap();
         create_dir_all(root.join("outside/repo2/.git")).unwrap();
 
-        let mut repos = Vec::new();
-        walk_repository(root, &mut repos);
+        let repos = scan_dir(root, root).unwrap();
 
-        let paths: Vec<String> = repos.iter().map(|r| r.relpath.clone()).collect();
+        let paths: Vec<PathBuf> = repos.iter().map(|r| r.relpath.clone()).collect();
         assert_eq!(paths.len(), 2);
-        assert!(paths.contains(&"repo1".to_string()));
-        assert!(paths.contains(&"outside/repo2".to_string()));
-        assert!(!paths.contains(&"repo1/nested".to_string()));
+        assert!(paths.contains(&"repo1".into()));
+        assert!(paths.contains(&"outside/repo2".into()));
+        assert!(!paths.contains(&"repo1/nested".into()));
     }
 
     #[test]
@@ -415,9 +358,9 @@ mod tests {
             .iter()
             .map(|p| p.to_str().unwrap().to_owned())
             .collect();
-        let repos = walk_repositories(&roots);
+        let repos = walk_repositories(&roots).unwrap();
 
-        let mut relpaths: Vec<&str> = repos.iter().map(|r| r.relpath.as_str()).collect();
+        let mut relpaths: Vec<&str> = repos.iter().map(|r| r.relpath.to_str().unwrap()).collect();
         relpaths.sort_unstable();
         // A hidden root is scanned, and a repository under nested roots is
         // listed once, relative to the innermost root.
@@ -434,13 +377,12 @@ mod tests {
         create_dir_all(root.join("visible/repo1/.git")).unwrap();
         create_dir_all(root.join("visible/.tmp/repo_hidden2/.git")).unwrap();
 
-        let mut repos = Vec::new();
-        walk_repository(root, &mut repos);
+        let repos = scan_dir(root, root).unwrap();
 
-        let paths: Vec<String> = repos.iter().map(|r| r.relpath.clone()).collect();
+        let paths: Vec<PathBuf> = repos.iter().map(|r| r.relpath.clone()).collect();
         assert_eq!(paths.len(), 1);
-        assert!(paths.contains(&"visible/repo1".to_string()));
-        assert!(!paths.contains(&".cache/repo_hidden".to_string()));
-        assert!(!paths.contains(&"visible/.tmp/repo_hidden2".to_string()));
+        assert!(paths.contains(&"visible/repo1".into()));
+        assert!(!paths.contains(&".cache/repo_hidden".into()));
+        assert!(!paths.contains(&"visible/.tmp/repo_hidden2".into()));
     }
 }

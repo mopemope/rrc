@@ -10,7 +10,7 @@ fn command(cmd: &[&str]) -> Command {
     command
 }
 
-fn check_status(cmd: &[&str], status: ExitStatus) -> Result<()> {
+pub fn check_status(cmd: &[&str], status: ExitStatus) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
@@ -26,12 +26,6 @@ pub fn run_silently(cmd: &[&str]) -> Result<bool> {
         .stderr(Stdio::null())
         .status()?;
     Ok(status.success())
-}
-
-/// Runs `cmd` with inherited standard streams. A non-zero exit status is an error.
-pub fn run(cmd: &[&str]) -> Result<()> {
-    let status = command(cmd).status()?;
-    check_status(cmd, status)
 }
 
 /// Runs `cmd` in `dir` with inherited standard streams. A non-zero exit status is an error.
@@ -74,8 +68,8 @@ mod tests {
 
     #[test]
     fn run_reports_exit_status() {
-        run(&["true"]).unwrap();
-        let err = run(&["false"]).unwrap_err();
+        run_with_work_dir(&["true"], ".").unwrap();
+        let err = run_with_work_dir(&["false"], ".").unwrap_err();
         assert!(err.to_string().contains("`false` failed"), "{err}");
     }
 
