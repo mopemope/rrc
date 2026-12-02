@@ -7,7 +7,7 @@ pub const CLONE_CMD: &[&str] = &["hg", "clone"];
 pub const UPDATE_CMD: &[&str] = &["hg", "pull", "--update"];
 
 pub fn from_str(url: &str) -> Result<VCSBackend> {
-    if run_silently(&["hg", "identify", url])? {
+    if run_silently(&["hg", "identify", "--", url])? {
         Ok(VCSBackend::MercurialBackend)
     } else {
         bail!("not a hg repository")

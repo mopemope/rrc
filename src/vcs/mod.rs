@@ -1,9 +1,12 @@
 mod git;
 mod hg;
 
-use crate::utils::{run, run_with_work_dir};
+use crate::utils::{check_status, run_with_work_dir};
 use anyhow::{Result, format_err};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VCSBackend {
@@ -11,24 +14,23 @@ pub enum VCSBackend {
     MercurialBackend,
 }
 
-const MARKERS: &[(&str, VCSBackend)] = &[
-    (git::MARKER, VCSBackend::GitBackend),
-    (hg::MARKER, VCSBackend::MercurialBackend),
-];
-
 impl VCSBackend {
     /// Clones the remote repository `url` into `path`.
-    pub fn clone_repository(&self, url: &str, path: &str) -> Result<()> {
+    pub fn clone_repository(&self, url: &str, path: &Path) -> Result<()> {
         let clone = match self {
             VCSBackend::GitBackend => git::CLONE_CMD,
             VCSBackend::MercurialBackend => hg::CLONE_CMD,
         };
-        let cmd: Vec<&str> = clone.iter().copied().chain([url, path]).collect();
-        run(&cmd)
+        let status = Command::new(clone[0])
+            .args(&clone[1..])
+            .args(["--", url])
+            .arg(path)
+            .status()?;
+        check_status(clone, status)
     }
 
     /// Updates the local repository at `path`.
-    pub fn update(&self, path: &str) -> Result<()> {
+    pub fn update(&self, path: &Path) -> Result<()> {
         run_with_work_dir(self.update_command(), path)
     }
 
@@ -51,20 +53,27 @@ pub fn detect_vcs(url: &str, host: &str) -> Result<VCSBackend> {
     })
 }
 
-/// Detects the backend from the name of a directory entry (`.git`, `.hg`).
-pub fn detect_vcs_from_path(name: &str) -> Option<VCSBackend> {
-    MARKERS
-        .iter()
-        .find(|(marker, _)| *marker == name)
-        .map(|(_, backend)| *backend)
-}
-
 /// Detects the backend of the local repository at `dir`, if it is one.
 pub fn detect_vcs_from_dir(dir: &Path) -> Option<VCSBackend> {
-    MARKERS
-        .iter()
-        .find(|(marker, _)| dir.join(marker).exists())
-        .map(|(_, backend)| *backend)
+    let git = dir.join(git::MARKER);
+    if let Ok(meta) = fs::metadata(&git) {
+        // Worktrees and submodules use a gitfile pointing at their metadata.
+        let mut header = [0; 8];
+        if meta.is_dir()
+            || (meta.is_file()
+                && File::open(git)
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .is_ok()
+                && &header == b"gitdir: ")
+        {
+            return Some(VCSBackend::GitBackend);
+        }
+    }
+    if dir.join(hg::MARKER).is_dir() {
+        Some(VCSBackend::MercurialBackend)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -81,16 +90,6 @@ mod tests {
         ] {
             assert_eq!(detect_vcs(url, host).unwrap(), VCSBackend::GitBackend);
         }
-    }
-
-    #[test]
-    fn test_detect_vcs_from_path() {
-        assert_eq!(detect_vcs_from_path(".git"), Some(VCSBackend::GitBackend));
-        assert_eq!(
-            detect_vcs_from_path(".hg"),
-            Some(VCSBackend::MercurialBackend)
-        );
-        assert_eq!(detect_vcs_from_path("invalid"), None);
     }
 
     #[test]

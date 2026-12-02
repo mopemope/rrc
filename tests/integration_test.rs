@@ -206,3 +206,210 @@ fn test_get_update_uses_local_clone() {
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains(&format!("update {}", repo.display())));
 }
+
+#[test]
+fn exact_filter_matches_trailing_components_and_limits_execution() {
+    let env = Env::new();
+    let docs = env.clone_repo("host/team/docs");
+    for path in ["host/team/docker-services", "host/other/docs"] {
+        fs::create_dir_all(env.root.join(path).join(".git")).unwrap();
+    }
+    let list = env.rrc(&["list", "--exact", "docs"]);
+    assert!(list.status.success(), "{list:?}");
+    assert_eq!(stdout(&list).lines().count(), 2);
+    assert!(!stdout(&list).contains("docker-services"));
+    let update = env.rrc(&["update", "-e", "team/docs"]);
+    assert!(update.status.success(), "{update:?}");
+    assert_eq!(stdout(&update).matches("update ").count(), 1);
+    let each = env.rrc(&["each", "-e", "team/docs", "--", "touch", "selected"]);
+    assert!(each.status.success(), "{each:?}");
+    assert!(docs.join("selected").exists());
+    assert!(!env.root.join("host/other/docs/selected").exists());
+    assert!(!env.root.join("host/team/docker-services/selected").exists());
+    assert!(!env.rrc(&["remove", ""]).status.success());
+}
+
+#[test]
+fn missing_explicit_config_errors_even_when_logging_is_off() {
+    let env = Env::new();
+    let missing = env.base.join("missing.toml");
+    for from_env in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rrc"));
+        if from_env {
+            cmd.env("RRC_CONFIG", &missing);
+        } else {
+            cmd.arg("-c").arg(&missing);
+        }
+        let out = cmd
+            .env("RUST_LOG", "off")
+            .env("RRC_ROOT", &env.root)
+            .arg("list")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("missing.toml"));
+    }
+}
+
+#[test]
+fn get_uses_host_routing_without_default_profile_and_reuses_old_clones() {
+    let env = Env::new();
+    let routed = env.base.join("routed");
+    fs::create_dir_all(routed.join("example.invalid/team/current/.git")).unwrap();
+    let old = env.clone_repo("example.invalid/team/old");
+    fs::write(
+        &env.config,
+        format!(
+            "[work]\nroot = {routed:?}\nhosts = ['EXAMPLE.INVALID']\n[archive]\nroot = {:?}\n",
+            env.root
+        ),
+    )
+    .unwrap();
+
+    let out = env.rrc(&["get", "ssh://git@Example.Invalid/team/current"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("exists "));
+    let out = env.rrc(&["get", "-u", "https://example.invalid/team/old"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains(&format!("update {}", old.display())));
+    assert!(!routed.join("example.invalid/team/old").exists());
+    let out = env.rrc(&["get", "-p", "typo", "https://example.invalid/team/current"]);
+    assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
+fn regular_marker_files_do_not_hide_real_repositories() {
+    let env = Env::new();
+    let repo = env.root.join("host/team/repo");
+    fs::create_dir_all(repo.join(".hg")).unwrap();
+    fs::write(env.root.join(".hg"), "ordinary file").unwrap();
+    fs::write(env.root.join("host/.git"), "ordinary file").unwrap();
+    let out = env.rrc(&["list"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).trim(), repo.to_str().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_are_deduplicated_and_non_utf8_paths_are_preserved() {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let env = Env::new();
+    let alias = env.base.join("z-alias");
+    symlink(&env.root, &alias).unwrap();
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {:?}\n[other]\nroot = {alias:?}\n",
+            env.root
+        ),
+    )
+    .unwrap();
+    let repo = env.root.join(OsStr::from_bytes(b"r\xff"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let out = env.rrc(&["list"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, [repo.as_os_str().as_bytes(), b"\n"].concat());
+    let out = env.rrc(&["each", "--", "sh", "-c", "echo run >> count"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(repo.join("count")).unwrap(), "run\n");
+
+    let other = env.root.join("r�");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let out = env.rrc(&["remove", "r�"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).lines().any(|line| line == format!("{repo:?}")));
+    assert!(
+        stdout(&out)
+            .lines()
+            .any(|line| line == format!("{other:?}"))
+    );
+    assert!(repo.is_dir() && other.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn get_respects_root_boundary_and_reuses_legacy_ssh_directory() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let legacy = env.root.join("Example.Invalid/team/repo");
+    fs::create_dir_all(legacy.join(".git")).unwrap();
+    for url in [
+        "ssh://git@Example.Invalid/team/repo",
+        "git@example.invalid:team/repo",
+        "https://EXAMPLE.INVALID/team/repo",
+    ] {
+        let out = env.rrc(&["get", url]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout(&out).contains(legacy.to_str().unwrap()));
+    }
+
+    let normalized = env.root.join("example.invalid/team/repo");
+    fs::create_dir_all(normalized.join(".git")).unwrap();
+    for (url, expected) in [
+        ("ssh://git@Example.Invalid/team/repo", &legacy),
+        ("git@example.invalid:team/repo", &normalized),
+    ] {
+        let out = env.rrc(&["get", url]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout(&out).contains(expected.to_str().unwrap()));
+    }
+    let outside = env.base.join("outside");
+    fs::create_dir_all(outside.join("team/repo/.git")).unwrap();
+    symlink(&outside, env.root.join("linked.invalid")).unwrap();
+    let out = env.rrc(&["get", "https://linked.invalid/team/repo"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("configured root"));
+}
+
+#[test]
+fn invalid_root_reports_a_scan_error() {
+    let env = Env::new();
+    fs::write(&env.config, format!("[default]\nroot = {:?}\n", env.config)).unwrap();
+    let out = env.rrc(&["list"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("failed to scan"));
+}
+
+#[test]
+fn an_empty_config_keeps_the_repository_set_empty() {
+    let env = Env::new();
+    fs::write(&env.config, "# No managed profiles\n").unwrap();
+    fs::create_dir_all(env.root.join("unmanaged/.git")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rrc"))
+        .arg("-c")
+        .arg(&env.config)
+        .env("RRC_ROOT", &env.root)
+        .args(["each", "--", "touch", "selected"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(!env.root.join("unmanaged/selected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn root_home_expands_to_an_absolute_clone_directory() {
+    let env = Env::new();
+    let repo = env.root.join("example.invalid/team/project");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let root = env.root.strip_prefix("/").unwrap();
+    fs::write(
+        &env.config,
+        format!("[default]\nroot = '~/{}'\n", root.display()),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rrc"))
+        .current_dir(&env.base)
+        .env("HOME", "/")
+        .arg("-c")
+        .arg(&env.config)
+        .arg("list")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).trim(), repo.to_str().unwrap());
+}

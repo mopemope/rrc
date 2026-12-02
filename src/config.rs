@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
-use dirs::home_dir;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
-use std::{env, fs, path};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::{env, fs};
 use toml::from_str;
 
 #[derive(Debug, Clone)]
 pub struct Config<'a> {
     pub repos: HashMap<String, RepositoryConfig>,
-    pub query: String,
     pub look: bool,
     pub profile: Option<&'a str>,
     pub each_cmd: Option<&'a Vec<&'a str>>,
@@ -26,7 +26,10 @@ pub struct RepositoryConfig {
 
 fn default_root() -> String {
     // `~` is expanded when the root is used.
-    env::var("RRC_ROOT").unwrap_or_else(|_| "~/repos".to_owned())
+    env::var("RRC_ROOT")
+        .ok()
+        .filter(|root| !root.is_empty())
+        .unwrap_or_else(|| "~/repos".to_owned())
 }
 
 impl Default for Config<'_> {
@@ -34,7 +37,6 @@ impl Default for Config<'_> {
         let mut repos = HashMap::new();
         let repo_config: RepositoryConfig = Default::default();
         repos.insert("default".to_owned(), repo_config);
-        let query = String::new();
         let profile = None;
         let look = false;
         let each_cmd = None;
@@ -42,7 +44,6 @@ impl Default for Config<'_> {
         let hosts = HashMap::new();
         Self {
             repos,
-            query,
             look,
             profile,
             each_cmd,
@@ -78,16 +79,18 @@ impl Config<'_> {
     }
 }
 
-pub fn parse_config<'a>(path: &str) -> Result<Config<'a>> {
+pub fn parse_config<'a>(explicit: Option<&Path>) -> Result<Config<'a>> {
     let mut config: Config = Default::default();
-    if !path::Path::new(path).exists() {
-        return Ok(config);
-    }
-    let config_toml =
-        fs::read_to_string(path).with_context(|| format!("failed to read config. path: {path}"))?;
+    let path = explicit
+        .map(Path::to_owned)
+        .unwrap_or_else(|| env::home_dir().unwrap_or_default().join("rrc.toml"));
+    let config_toml = match fs::read_to_string(&path) {
+        Err(e) if explicit.is_none() && e.kind() == ErrorKind::NotFound => return Ok(config),
+        result => result.with_context(|| format!("failed to read config: {}", path.display()))?,
+    };
 
-    let repos: HashMap<String, RepositoryConfig> =
-        from_str(&config_toml).with_context(|| format!("failed parse toml. path: {path}"))?;
+    let repos: HashMap<String, RepositoryConfig> = from_str(&config_toml)
+        .with_context(|| format!("failed to parse config: {}", path.display()))?;
 
     // Iterate in a stable (sorted) order so that a host listed in several
     // profiles always resolves to the same root.
@@ -95,23 +98,21 @@ pub fn parse_config<'a>(path: &str) -> Result<Config<'a>> {
     names.sort();
     for repo_conf in names.into_iter().map(|name| &repos[name]) {
         let root = &repo_conf.root;
+        anyhow::ensure!(
+            !root.is_empty(),
+            "empty repository root in {}",
+            path.display()
+        );
         for host in &repo_conf.hosts {
             config
                 .hosts
-                .entry(host.to_owned())
+                .entry(host.to_ascii_lowercase())
                 .or_insert_with(|| root.to_owned());
         }
     }
     config.repos = repos;
 
     Ok(config)
-}
-
-pub fn get_config_path() -> String {
-    env::var("RRC_CONFIG").unwrap_or_else(|_| match home_dir() {
-        Some(home) => home.join("rrc.toml").to_string_lossy().into_owned(),
-        None => "rrc.toml".to_owned(),
-    })
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ pub fn from_str(url: &str, host: &str) -> Result<VCSBackend> {
         return Ok(VCSBackend::GitBackend);
     }
 
-    if run_silently(&["git", "ls-remote", url])? {
+    if run_silently(&["git", "ls-remote", "--", url])? {
         Ok(VCSBackend::GitBackend)
     } else {
         bail!("not a git repository")

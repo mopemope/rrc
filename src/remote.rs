@@ -2,30 +2,36 @@ use crate::config::Config;
 use crate::utils::{chdir, expand_home};
 use crate::vcs::{VCSBackend, detect_vcs, detect_vcs_from_dir};
 use anyhow::{Context, Result, bail};
-use log::debug;
-use std::fs::create_dir_all;
-use std::path::{Component, Path};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::{fs, io};
 use url::Url;
 
-/// A remote repository resolved to its local clone location.
+/// A remote repository and its path relative to the host directory.
 #[derive(Debug)]
 struct Remote {
     /// The url passed to the VCS.
     url: String,
     host: String,
-    /// The local clone path (`<root>/<host>/<path>`).
+    /// The repository path below the host directory.
     path: String,
 }
 
 /// Parses scp-like syntax (`[user@]host:path`) the way git does: it is only
 /// recognized when there is no slash before the first colon.
 fn parse_scp_like(s: &str) -> Option<(&str, &str)> {
-    let (head, path) = s.split_once(':')?;
-    if head.contains('/') {
-        return None;
-    }
-    let host = head.rsplit_once('@').map_or(head, |(_, host)| host);
-    if host.is_empty() || path.is_empty() {
+    let authority = s.split('/').next()?;
+    let host_port = authority
+        .split_once('@')
+        .filter(|(user, _)| !user.contains(':'))
+        .map_or(s, |(user, _)| &s[user.len() + 1..]);
+    let (host, path) = if host_port.starts_with('[') {
+        let end = host_port.find(']')? + 1;
+        (&host_port[..end], host_port[end..].strip_prefix(':')?)
+    } else {
+        host_port.split_once(':')?
+    };
+    if host.contains('/') || host.is_empty() || path.is_empty() {
         return None;
     }
     Some((host, path))
@@ -39,6 +45,10 @@ fn repo_path(raw_url: &str, path: &str) -> Result<String> {
         .unwrap_or(path)
         .trim_end_matches('/');
     let valid = !path.is_empty()
+        && !path.contains('\\')
+        && !path
+            .split('/')
+            .any(|part| matches!(part, "." | ".git" | ".hg"))
         && Path::new(path)
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
@@ -77,77 +87,170 @@ fn split_url(raw_url: &str) -> Result<(String, String, String)> {
     }
 }
 
-fn parse_url(config: &Config<'_>, default_root: &str, raw_url: &str) -> Result<Remote> {
-    let (url, host, path) = split_url(raw_url)?;
-    let root = config.hosts.get(&host).map_or(default_root, String::as_str);
-    let root = expand_home(root).context("failed to expand home")?;
-    let dir = root.join(&host).join(path);
-    let remote = Remote {
-        url,
-        host,
-        path: dir.to_str().context("non UTF-8 path")?.to_owned(),
-    };
-    debug!("{remote:?}");
-    Ok(remote)
-}
-
-fn update_local(config: &Config<'_>, remote: &Remote, backend: VCSBackend) -> Result<()> {
-    println!("update {}", remote.path);
-    backend.update(&remote.path)?;
-    if config.look {
-        chdir(&remote.path)?;
-    }
-    Ok(())
-}
-
-/// Clones `raw_url` into the root of the selected profile.
-/// An already cloned repository is left as it is.
-pub fn get(config: &Config<'_>, raw_url: &str) -> Result<()> {
-    let profile = config.profile.unwrap_or("default");
-    let root = &config.profile(profile)?.root;
-    debug!("default repos_root {root}");
-
-    let remote = parse_url(config, root, raw_url)?;
-    let path = Path::new(&remote.path);
-    if detect_vcs_from_dir(path).is_some() {
-        println!("exists {}", remote.path);
-    } else {
-        let vcs = detect_vcs(&remote.url, &remote.host)?;
-        if let Some(parent) = path.parent() {
-            create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
+impl Remote {
+    fn parse(raw_url: &str) -> Result<Self> {
+        let (url, host, path) = split_url(raw_url)?;
+        if Path::new(&host).file_name() != Some(host.as_ref())
+            || host.contains('\\')
+            || raw_url.starts_with('-')
+            || url.contains(char::is_control)
+            || path.starts_with(':')
+        {
+            bail!("invalid repository address: {raw_url}");
         }
-        println!("clone {} -> {}", remote.url, remote.path);
-        vcs.clone_repository(&remote.url, &remote.path)?;
+        Ok(Self { url, host, path })
     }
+
+    fn checked_path(&self, root: &Path, host: &OsStr) -> Result<PathBuf> {
+        let path = root.join(host).join(&self.path);
+        let mut ancestor = root.to_owned();
+        for part in path.strip_prefix(root)? {
+            ancestor.push(part);
+            match fs::symlink_metadata(&ancestor) {
+                Ok(meta) if meta.is_symlink() => {
+                    let target = ancestor
+                        .canonicalize()
+                        .with_context(|| format!("failed to resolve {}", ancestor.display()))?;
+                    if !target.starts_with(root.canonicalize()?) {
+                        bail!(
+                            "repository path leaves the configured root at {}",
+                            ancestor.display()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to inspect {}", ancestor.display()));
+                }
+            }
+        }
+        Ok(path)
+    }
+
+    /// Before host normalization, SSH URLs could leave a mixed-case directory
+    /// on a case-sensitive filesystem. Check for an actual clone before reuse.
+    fn locate(&self, root: &str) -> Result<(PathBuf, Option<VCSBackend>)> {
+        let root = expand_home(root).context("failed to expand home")?;
+        let normalized = self.host.to_ascii_lowercase();
+        if self.host != normalized && root.join(&self.host).join(&self.path).is_dir() {
+            // An existing clone at the original SSH spelling takes precedence:
+            // older releases could manage both spellings as separate worktrees.
+            let original = self.checked_path(&root, self.host.as_ref())?;
+            if let Some(vcs) = detect_vcs_from_dir(&original) {
+                return Ok((original, Some(vcs)));
+            }
+        }
+        let host = OsStr::new(&normalized);
+        let path = self.checked_path(&root, host)?;
+        if let Some(vcs) = detect_vcs_from_dir(&path) {
+            return Ok((path, Some(vcs)));
+        }
+        let entries = match fs::read_dir(&root) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok((path, None));
+            }
+            result => result.with_context(|| format!("failed to read {}", root.display()))?,
+        };
+        let mut found: Option<(PathBuf, VCSBackend)> = None;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name != host
+                && name.eq_ignore_ascii_case(host)
+                && entry.path().join(&self.path).is_dir()
+            {
+                let candidate = self.checked_path(&root, &name)?;
+                if let Some(vcs) = detect_vcs_from_dir(&candidate) {
+                    if let Some((other, _)) = &found {
+                        anyhow::ensure!(
+                            other.canonicalize()? == candidate.canonicalize()?,
+                            "ambiguous host directories for {} under {}",
+                            self.host,
+                            root.display()
+                        );
+                    } else {
+                        found = Some((candidate, vcs));
+                    }
+                }
+            }
+        }
+        Ok(match found {
+            Some((path, vcs)) => (path, Some(vcs)),
+            None => (path, None),
+        })
+    }
+}
+
+/// Reuse the clone at the configured destination first. An unscoped update
+/// also searches other configured roots for a clone made before a routing change.
+pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
+    let remote = Remote::parse(raw_url)?;
+    let host = remote.host.to_ascii_lowercase();
+    let profile = match config.profile {
+        Some(name) => Some(config.profile(name)?),
+        None => config.repos.get("default"),
+    };
+    let preferred = config.hosts.get(&host).or_else(|| profile.map(|p| &p.root));
+    let mut roots = preferred.into_iter().collect::<Vec<_>>();
+    if update {
+        match config.profile {
+            None => roots.extend(config.roots().into_iter().filter(|r| Some(*r) != preferred)),
+            Some(_) => roots.extend(profile.map(|p| &p.root).filter(|r| Some(*r) != preferred)),
+        }
+    }
+
+    let mut destination = None;
+    let mut existing = None;
+    for root in roots {
+        let (path, vcs) = remote.locate(root)?;
+        if let Some(vcs) = vcs {
+            existing = Some((vcs, path));
+            break;
+        }
+        if Some(root) == preferred {
+            destination = Some(path);
+        }
+    }
+
+    let path = match existing {
+        Some((vcs, path)) => {
+            if update {
+                println!("update {}", path.display());
+                vcs.update(&path)?;
+            } else {
+                println!("exists {}", path.display());
+            }
+            path
+        }
+        None => {
+            let path = destination
+                .context("no default profile or matching host; select a profile with --profile")?;
+            let vcs = detect_vcs(&remote.url, &host)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            println!("clone {} -> {}", remote.url, path.display());
+            vcs.clone_repository(&remote.url, &path)?;
+            path
+        }
+    };
     if config.look {
         chdir(path)?;
     }
     Ok(())
 }
 
-/// Updates the local clone of `raw_url` if one exists in any root (or in the
-/// root of the selected profile), and clones it otherwise.
-pub fn update_or_get(config: &Config<'_>, raw_url: &str) -> Result<()> {
-    let roots: Vec<&String> = match config.profile {
-        Some(profile) => vec![&config.profile(profile)?.root],
-        None => config.roots().into_iter().collect(),
-    };
-    for root in roots {
-        let remote = parse_url(config, root, raw_url)?;
-        // Detect from the local clone: no network round trip is needed.
-        if let Some(backend) = detect_vcs_from_dir(Path::new(&remote.path)) {
-            return update_local(config, &remote, backend);
-        }
-    }
-    // not found
-    get(config, raw_url)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
 
     #[test]
     fn test_parse_scp_like() {
@@ -170,77 +273,76 @@ mod tests {
         assert_eq!(parse_scp_like("host:"), None);
     }
 
-    fn path_of(config: &Config<'_>, raw_url: &str) -> String {
-        parse_url(config, "/tmp/repos", raw_url).unwrap().path
+    fn path_of(raw_url: &str) -> PathBuf {
+        let remote = Remote::parse(raw_url).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (path, _) = remote.locate(root.path().to_str().unwrap()).unwrap();
+        path.strip_prefix(root.path()).unwrap().to_owned()
     }
 
     #[test]
     fn test_parse_url() {
-        let config = Config::default();
-
         // HTTPS URL
-        let remote = parse_url(&config, "/tmp/repos", "https://github.com/mopemope/rrc").unwrap();
+        let remote = Remote::parse("https://github.com/mopemope/rrc").unwrap();
         assert_eq!(remote.url, "https://github.com/mopemope/rrc");
         assert_eq!(remote.host, "github.com");
-        assert_eq!(remote.path, "/tmp/repos/github.com/mopemope/rrc");
+        assert_eq!(remote.path, "mopemope/rrc");
 
         // Git SCP-like URL
-        let remote = parse_url(&config, "/tmp/repos", "git@github.com:mopemope/rrc.git").unwrap();
+        let remote = Remote::parse("git@github.com:mopemope/rrc.git").unwrap();
         assert_eq!(remote.url, "git@github.com:mopemope/rrc.git");
-        assert_eq!(remote.path, "/tmp/repos/github.com/mopemope/rrc");
+        assert_eq!(remote.path, "mopemope/rrc");
 
         // The host is normalized to lower case, as for URLs.
-        let remote = parse_url(&config, "/tmp/repos", "git@GitHub.com:mopemope/rrc").unwrap();
+        let remote = Remote::parse("git@GitHub.com:mopemope/rrc").unwrap();
         assert_eq!(remote.host, "github.com");
-        assert_eq!(remote.path, "/tmp/repos/github.com/mopemope/rrc");
+        assert_eq!(remote.path, "mopemope/rrc");
 
         // SCP-like URL without user
-        let remote = parse_url(&config, "/tmp/repos", "github.com:mopemope/rrc").unwrap();
+        let remote = Remote::parse("github.com:mopemope/rrc").unwrap();
         assert_eq!(remote.url, "github.com:mopemope/rrc");
-        assert_eq!(remote.path, "/tmp/repos/github.com/mopemope/rrc");
+        assert_eq!(remote.path, "mopemope/rrc");
 
         // Short GitHub URL
-        let remote = parse_url(&config, "/tmp/repos", "mopemope/rrc").unwrap();
+        let remote = Remote::parse("mopemope/rrc").unwrap();
         assert_eq!(remote.url, "https://github.com/mopemope/rrc");
-        assert_eq!(remote.path, "/tmp/repos/github.com/mopemope/rrc");
+        assert_eq!(remote.path, "mopemope/rrc");
 
         // Host and path without scheme
-        let remote = parse_url(&config, "/tmp/repos", "gitlab.com/a/b").unwrap();
+        let remote = Remote::parse("gitlab.com/a/b").unwrap();
         assert_eq!(remote.url, "https://gitlab.com/a/b");
-        assert_eq!(remote.path, "/tmp/repos/gitlab.com/a/b");
+        assert_eq!(remote.path, "a/b");
 
         // ssh:// URL
         assert_eq!(
-            path_of(&config, "ssh://git@example.com:2222/a/b.git"),
-            "/tmp/repos/example.com/a/b"
+            path_of("ssh://git@example.com:2222/a/b.git"),
+            Path::new("example.com/a/b")
         );
     }
 
     #[test]
     fn test_parse_url_keeps_dots_in_name() {
-        let config = Config::default();
         assert_eq!(
-            path_of(&config, "https://github.com/socketio/socket.io"),
-            "/tmp/repos/github.com/socketio/socket.io"
+            path_of("https://github.com/socketio/socket.io"),
+            Path::new("github.com/socketio/socket.io")
         );
         assert_eq!(
-            path_of(&config, "git@github.com:socketio/socket.io.git"),
-            "/tmp/repos/github.com/socketio/socket.io"
+            path_of("git@github.com:socketio/socket.io.git"),
+            Path::new("github.com/socketio/socket.io")
         );
         assert_eq!(
-            path_of(&config, "https://github.com/a/b.git/"),
-            "/tmp/repos/github.com/a/b"
+            path_of("https://github.com/a/b.git/"),
+            Path::new("github.com/a/b")
         );
         // Only a single `.git` suffix is removed.
         assert_eq!(
-            path_of(&config, "https://github.com/a/b.git.git"),
-            "/tmp/repos/github.com/a/b.git"
+            path_of("https://github.com/a/b.git.git"),
+            Path::new("github.com/a/b.git")
         );
     }
 
     #[test]
     fn test_parse_url_rejects_invalid_paths() {
-        let config = Config::default();
         for raw_url in [
             "https://github.com",
             "https://github.com/",
@@ -249,25 +351,36 @@ mod tests {
             "host:./repo",
         ] {
             assert!(
-                parse_url(&config, "/tmp/repos", raw_url).is_err(),
+                Remote::parse(raw_url).is_err(),
                 "{raw_url} should be rejected"
             );
         }
     }
 
     #[test]
-    fn test_parse_url_host_root() {
-        let mut config = Config::default();
-        config
-            .hosts
-            .insert("github.com".to_string(), "/gh/src".to_string());
+    fn host_lookup_ignores_similarly_named_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Example.Invalid"), "host notes").unwrap();
+        for url in [
+            "https://example.invalid/team/project",
+            "ssh://git@Example.Invalid/team/project",
+        ] {
+            let remote = Remote::parse(url).unwrap();
+            let (path, vcs) = remote.locate(root.path().to_str().unwrap()).unwrap();
+            assert_eq!(path, root.path().join("example.invalid/team/project"));
+            assert_eq!(vcs, None);
+        }
+    }
+
+    #[test]
+    fn test_normalize_ssh_hosts() {
         assert_eq!(
-            path_of(&config, "mopemope/rrc"),
-            "/gh/src/github.com/mopemope/rrc"
+            path_of("ssh://user@GitLab.COM/team/project"),
+            Path::new("gitlab.com/team/project")
         );
         assert_eq!(
-            path_of(&config, "gitlab.com/a/b"),
-            "/tmp/repos/gitlab.com/a/b"
+            Remote::parse("git@[::1]:team/project.git").unwrap().host,
+            "[::1]"
         );
     }
 }

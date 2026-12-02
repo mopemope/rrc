@@ -2,21 +2,9 @@ use std::path::{Path, PathBuf};
 
 pub fn expand_home(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
-    if path.starts_with("~") {
-        if path == Path::new("~") {
-            dirs::home_dir()
-        } else {
-            dirs::home_dir().map(|mut h| {
-                if h == Path::new("/") {
-                    path.strip_prefix("~").unwrap().to_path_buf()
-                } else {
-                    h.push(path.strip_prefix("~/").unwrap());
-                    h
-                }
-            })
-        }
-    } else {
-        Some(path.to_path_buf())
+    match path.strip_prefix("~") {
+        Ok(rest) => std::env::home_dir().map(|home| home.join(rest)),
+        Err(_) => Some(path.to_owned()),
     }
 }
 
@@ -31,7 +19,7 @@ mod tests {
         assert_eq!(expand_home("/foo/bar").unwrap(), Path::new("/foo/bar"));
 
         // ~ expansion
-        let home = dirs::home_dir().unwrap();
+        let home = std::env::home_dir().unwrap();
         assert_eq!(expand_home("~").unwrap(), home);
 
         // ~/path expansion
