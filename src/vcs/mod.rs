@@ -1,12 +1,11 @@
 mod git;
 mod hg;
 
-use crate::utils::{check_status, run_with_work_dir};
-use anyhow::{Result, format_err};
+use crate::utils::{check_status, command, run_with_work_dir};
+use anyhow::{Context, Result, ensure, format_err};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VCSBackend {
@@ -21,12 +20,31 @@ impl VCSBackend {
             VCSBackend::GitBackend => git::CLONE_CMD,
             VCSBackend::MercurialBackend => hg::CLONE_CMD,
         };
-        let status = Command::new(clone[0])
-            .args(&clone[1..])
-            .args(["--", url])
-            .arg(path)
-            .status()?;
+        let status = command(clone).args(["--", url]).arg(path).status()?;
         check_status(clone, status)
+    }
+
+    /// Removes the confirmed checkout. Let Git unregister linked worktrees
+    /// and enforce its protections when another checkout shares the repository.
+    pub fn remove(&self, path: &Path) -> Result<()> {
+        ensure!(
+            detect_vcs_from_dir(path) == Some(*self),
+            "repository marker changed at {}",
+            path.display()
+        );
+        // An explicitly configured root may itself be a directory symlink.
+        // Remove the confirmed link, leaving the checkout it points to intact.
+        if fs::symlink_metadata(path)?.is_symlink() {
+            #[cfg(windows)]
+            let removed = fs::remove_dir(path);
+            #[cfg(not(windows))]
+            let removed = fs::remove_file(path);
+            return removed.with_context(|| format!("failed to unlink {}", path.display()));
+        }
+        if matches!(self, Self::GitBackend) {
+            return git::remove(path);
+        }
+        fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))
     }
 
     /// Updates the local repository at `path`.

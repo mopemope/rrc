@@ -3,6 +3,7 @@ use crate::utils::{chdir, expand_home};
 use crate::vcs::{VCSBackend, detect_vcs, detect_vcs_from_dir};
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 use url::Url;
@@ -131,7 +132,7 @@ impl Remote {
 
     /// Before host normalization, SSH URLs could leave a mixed-case directory
     /// on a case-sensitive filesystem. Check for an actual clone before reuse.
-    fn locate(&self, root: &str) -> Result<(PathBuf, Option<VCSBackend>)> {
+    fn locate(&self, root: &Path) -> Result<(PathBuf, Option<VCSBackend>)> {
         let root = expand_home(root).context("failed to expand home")?;
         let normalized = self.host.to_ascii_lowercase();
         if self.host != normalized && root.join(&self.host).join(&self.path).is_dir() {
@@ -197,12 +198,20 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
         Some(name) => Some(config.profile(name)?),
         None => config.repos.get("default"),
     };
-    let preferred = config.hosts.get(&host).or_else(|| profile.map(|p| &p.root));
+    let preferred = config
+        .hosts
+        .get(&host)
+        .map(PathBuf::as_path)
+        .or_else(|| profile.map(|p| p.root.as_path()));
     let mut roots = preferred.into_iter().collect::<Vec<_>>();
     if update {
         match config.profile {
             None => roots.extend(config.roots().into_iter().filter(|r| Some(*r) != preferred)),
-            Some(_) => roots.extend(profile.map(|p| &p.root).filter(|r| Some(*r) != preferred)),
+            Some(_) => roots.extend(
+                profile
+                    .map(|p| p.root.as_path())
+                    .filter(|r| Some(*r) != preferred),
+            ),
         }
     }
 
@@ -222,10 +231,10 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
     let path = match existing {
         Some((vcs, path)) => {
             if update {
-                println!("update {}", path.display());
+                writeln!(io::stdout().lock(), "update {}", path.display())?;
                 vcs.update(&path)?;
             } else {
-                println!("exists {}", path.display());
+                writeln!(io::stdout().lock(), "exists {}", path.display())?;
             }
             path
         }
@@ -237,7 +246,12 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
-            println!("clone {} -> {}", remote.url, path.display());
+            writeln!(
+                io::stdout().lock(),
+                "clone {} -> {}",
+                remote.url,
+                path.display()
+            )?;
             vcs.clone_repository(&remote.url, &path)?;
             path
         }
@@ -276,7 +290,7 @@ mod tests {
     fn path_of(raw_url: &str) -> PathBuf {
         let remote = Remote::parse(raw_url).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let (path, _) = remote.locate(root.path().to_str().unwrap()).unwrap();
+        let (path, _) = remote.locate(root.path()).unwrap();
         path.strip_prefix(root.path()).unwrap().to_owned()
     }
 
@@ -366,7 +380,7 @@ mod tests {
             "ssh://git@Example.Invalid/team/project",
         ] {
             let remote = Remote::parse(url).unwrap();
-            let (path, vcs) = remote.locate(root.path().to_str().unwrap()).unwrap();
+            let (path, vcs) = remote.locate(root.path()).unwrap();
             assert_eq!(path, root.path().join("example.invalid/team/project"));
             assert_eq!(vcs, None);
         }

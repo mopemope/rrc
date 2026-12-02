@@ -43,12 +43,19 @@ scp-like `[user@]host:user/repo`, `host/user/repo` or `user/repo` (GitHub).
 
 `update` and `each` run in parallel and exit with an error if any repository
 failed. The output of `update` is printed as one block per repository.
+Child commands use the selected checkout even when invoked from a Git hook
+that sets `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`.
 `--exact` on `list`, `update` and `each` matches whole trailing path components
 such as `project`, `team/project` or `host/team/project`. The positional queries
 for `look` and `remove` support fuzzy matching. Local searches skip hidden
 directories below a configured root. Use `get -u` with the URL to update a
 hidden repository such as `org/.github`.
-`remove` asks for confirmation for each repository (default: no).
+`remove` asks for confirmation for each repository (default: no). When Git
+worktrees share a repository, Git handles removal. A linked worktree must be
+clean and unlocked, and the main checkout can be removed after its linked
+worktrees have been removed. If a profile points directly to a checkout, its
+directory name can be used as the query. Removing a profile root that is a
+symlink unlinks that name and retains the checkout it references.
 
 The config file can also be set with `RRC_CONFIG`, and the default root with `RRC_ROOT`.
 

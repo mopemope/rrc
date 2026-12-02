@@ -1,6 +1,7 @@
 use std::fs;
-
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 #[test]
 fn test_list_command() {
@@ -37,9 +38,6 @@ root = "{test_root}"
     assert!(output.contains(&format!("{test_root}/category/repo2")));
     assert!(!output.contains("not_a_repo")); // Should not list non-repos
 }
-
-use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -117,16 +115,34 @@ impl Env {
         dest
     }
 
-    fn rrc(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_rrc"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rrc"));
+        command
             .arg("-c")
             .arg(&self.config)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn rrc(&self, args: &[&str]) -> Output {
+        self.command(args)
             .output()
             .expect("Failed to execute command")
+    }
+
+    fn confirm_removal(&self, query: &str) -> Output {
+        let mut child = self
+            .command(&["remove", query])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        child.wait_with_output().unwrap()
     }
 }
 
@@ -412,4 +428,197 @@ fn root_home_expands_to_an_absolute_clone_directory() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(stdout(&out).trim(), repo.to_str().unwrap());
+}
+
+#[test]
+fn removing_git_worktrees_preserves_siblings_and_unregisters_the_selected_tree() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let side = env.root.join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "topic",
+            side.to_str().unwrap(),
+        ],
+    );
+    let out = env.confirm_removal("main");
+    assert!(!out.status.success(), "{out:?}");
+    git(&side, &["status", "--porcelain"]);
+
+    git(&main, &["worktree", "lock", side.to_str().unwrap()]);
+    assert!(!env.confirm_removal("linked").status.success());
+    git(&main, &["worktree", "unlock", side.to_str().unwrap()]);
+    fs::write(side.join("untracked"), "keep").unwrap();
+    assert!(!env.confirm_removal("linked").status.success());
+    assert_eq!(fs::read(side.join("untracked")).unwrap(), b"keep");
+    fs::remove_file(side.join("untracked")).unwrap();
+
+    let out = env.confirm_removal("linked");
+    assert!(out.status.success() && !side.exists(), "{out:?}");
+    // Without unregistering the worktree Git still considers topic checked out.
+    git(&main, &["switch", "topic"]);
+    let out = env.confirm_removal("main");
+    assert!(out.status.success() && !main.exists(), "{out:?}");
+}
+
+#[test]
+fn commands_use_the_selected_git_checkout_even_when_called_from_another_repository() {
+    let env = Env::new();
+    let selected = env.clone_repo("selected");
+    let caller = env.base.join("caller");
+    fs::create_dir(&caller).unwrap();
+    git(&caller, &["init", "-q"]);
+    git(&caller, &["config", "rrctest.checkout", "caller"]);
+    git(&selected, &["config", "rrctest.checkout", "selected"]);
+    let run = |args: &[&str]| {
+        env.command(args)
+            .env("GIT_CONFIG", caller.join(".git/config"))
+            .env("GIT_DIR", caller.join(".git"))
+            .env("GIT_WORK_TREE", &caller)
+            .env("GIT_INDEX_FILE", caller.join(".git/index"))
+            .output()
+            .unwrap()
+    };
+    let out = run(&["each", "--", "git", "rev-parse", "--show-toplevel"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).lines().last(), selected.to_str());
+    let out = run(&["each", "--", "git", "config", "--get", "rrctest.checkout"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).lines().last(), Some("selected"));
+    let out = run(&["update", "--exact", "selected"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_environment_paths_are_used_for_local_and_remote_operations() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let env = Env::new();
+    let root = env.base.join(OsStr::from_bytes(b"repos-\xff"));
+    let repo = root.join("example.invalid/team/project");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(&env.config, "[default]\nhosts = ['example.invalid']\n").unwrap();
+    let run = |args: &[&str]| {
+        env.command(args)
+            .env("RRC_ROOT", &root)
+            .env("HOME", &env.base)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["list"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, [repo.as_os_str().as_bytes(), b"\n"].concat());
+    let out = run(&["get", "example.invalid:team/project.git"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).starts_with("exists "));
+
+    let shell = env.base.join(OsStr::from_bytes(b"shell-\xff"));
+    std::os::unix::fs::symlink("/bin/pwd", &shell).unwrap();
+    let out = env
+        .command(&["look", "project"])
+        .env("RRC_ROOT", &root)
+        .env("SHELL", shell)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, [repo.as_os_str().as_bytes(), b"\n"].concat());
+}
+
+#[test]
+fn a_closed_output_pipe_reports_failure_without_executing_the_command() {
+    let env = Env::new();
+    let repo = env.root.join("project");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = env
+        .command(&["each", "--", "touch", "ran"])
+        .env("RUST_LOG", "off")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!repo.join("ran").exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("project") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn incomplete_worktree_registration_protects_the_shared_repository() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let side = env.base.join("side");
+    git(
+        &main,
+        &["worktree", "add", "--detach", side.to_str().unwrap()],
+    );
+    let pointer = main.join(".git/worktrees/side/gitdir");
+    let saved = fs::read(&pointer).unwrap();
+    fs::remove_file(&pointer).unwrap();
+
+    let out = env.confirm_removal("main");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(main.join(".git/objects").is_dir());
+    fs::write(pointer, saved).unwrap();
+    git(&side, &["status", "--porcelain"]);
+}
+
+#[test]
+fn a_checkout_that_is_itself_a_profile_root_can_be_selected_by_name() {
+    let env = Env::new();
+    let repo = env.clone_repo("project");
+    fs::write(&env.config, "[default]\nroot = '.'\n").unwrap();
+    let out = env
+        .command(&["list", "--exact", "project"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).trim(), ".");
+
+    fs::write(&env.config, format!("[default]\nroot = {repo:?}\n")).unwrap();
+    let out = env.rrc(&["each", "--exact", "project", "--", "touch", "selected"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(repo.join("selected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_symlink_profile_root_unlinks_only_the_named_alias() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let side = env.root.join("side");
+    let link = env.base.join("z-alias");
+    git(
+        &main,
+        &["worktree", "add", "--detach", side.to_str().unwrap()],
+    );
+    std::os::unix::fs::symlink(&side, &link).unwrap();
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {:?}\n[linked]\nroot = '{}/'\n",
+            env.root,
+            link.display()
+        ),
+    )
+    .unwrap();
+    let out = env.rrc(&["list", "--exact", "z-alias"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(Path::new(stdout(&out).trim()), link);
+    let out = env.confirm_removal("z-alias");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!link.exists());
+    git(&side, &["status", "--porcelain"]);
 }
