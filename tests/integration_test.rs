@@ -520,16 +520,30 @@ fn native_environment_paths_are_used_for_local_and_remote_operations() {
     assert!(out.status.success(), "{out:?}");
     assert!(stdout(&out).starts_with("exists "));
 
-    let shell = env.base.join(OsStr::from_bytes(b"shell-\xff"));
-    std::os::unix::fs::symlink("/bin/pwd", &shell).unwrap();
+    // Keep the shell's real executable name, including on multi-call systems.
+    let bin = env.base.join(OsStr::from_bytes(b"bin-\xff"));
+    std::os::unix::fs::symlink("/bin", &bin).unwrap();
+    let shell = bin.join("sh");
+    let input = env.base.join("input.sh");
+    fs::write(&input, b"printf '%s\\n' \"$0\"\npwd -P\n").unwrap();
     let out = env
         .command(&["look", "project"])
         .env("RRC_ROOT", &root)
-        .env("SHELL", shell)
+        .env("SHELL", &shell)
+        .stdin(fs::File::open(input).unwrap())
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, [repo.as_os_str().as_bytes(), b"\n"].concat());
+    assert_eq!(
+        out.stdout,
+        [
+            shell.as_os_str().as_bytes(),
+            b"\n",
+            repo.canonicalize().unwrap().as_os_str().as_bytes(),
+            b"\n",
+        ]
+        .concat()
+    );
 }
 
 #[test]
