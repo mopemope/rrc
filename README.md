@@ -87,11 +87,19 @@ checkout, including initialized Git submodules and checkouts in hidden
 directories. The check also covers metadata directories, treats marker
 names case-insensitively and preserves symlinks named `.git` or `.hg`.
 Move or remove nested checkouts separately first.
-For Mercurial, `remove` checks all configured roots for working copies
-that use the selected repository through `hg share`, even with `--profile`.
-Remove or unshare dependent copies first. This scan includes hidden and
-nested working copies, skips VCS metadata directories and does not follow
-directory links below a root. Shares outside these roots are not detected.
+
+Before removal, `remove` checks all configured roots for
+other working copies that depend on it, even with `--profile`. This covers
+Git object alternates (including `git clone --shared` and `--reference`),
+separate Git directories and Mercurial `hg share` stores. Remove dependent
+copies or make them independent first. For Git, an alternates entry still
+counts as a dependency after repacking.
+
+The scan includes hidden and nested working copies, skips VCS metadata
+directories and does not follow directory links below a root. It can take
+time on large trees. Check for dependents outside these roots and in bare
+repositories manually before removal. If the scan cannot read a directory
+or verify a Git path file (including files over 1 MiB), removal stops.
 An empty `.hg` directory alone is insufficient for removal. A checkout with
 both Git and Mercurial metadata must be handled manually.
 
@@ -99,7 +107,8 @@ When Git worktrees share a repository, Git handles removal. A linked worktree mu
 clean and unlocked, and the main checkout can be removed after its linked
 worktrees have been removed. If a profile points directly to a checkout, its
 directory name can be used as the query. Removing a profile root that is a
-symlink unlinks that name and retains the checkout it references.
+symlink unlinks that name and retains the checkout it references. A shared
+clone that depends on the link name prevents its removal.
 
 The config file can also be set with `RRC_CONFIG`, and the default root with `RRC_ROOT`.
 An absent `~/rrc.toml` allows the default root. A broken link at that path

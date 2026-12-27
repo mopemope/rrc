@@ -1,5 +1,5 @@
 use super::VCSBackend;
-use crate::utils::{expand_home, run_silently};
+use crate::utils::run_silently;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs, io,
@@ -18,49 +18,18 @@ pub fn from_str(url: &str) -> Result<VCSBackend> {
     }
 }
 
-/// Mercurial shares record the store in the borrowing checkout only.
-/// A profile filter limits deletion candidates, not the search for dependents.
-pub fn check_removal<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> Result<()> {
-    let source = path.canonicalize()?;
-    let hg = source.join(MARKER);
+pub fn verify_checkout(path: &Path) -> Result<()> {
+    let hg = path.join(MARKER);
     // Mercurial also recognizes an empty .hg directory as a legacy repo.
     // Require evidence of a modern repository or an actual legacy changelog.
     ensure!(
         hg.join("requires").is_file() || hg.join("00changelog.i").is_file(),
         "cannot verify Mercurial metadata at {hg:?}"
     );
-
-    let mut pending = Vec::new();
-    for root in roots {
-        let root = expand_home(root).context("failed to expand repository root")?;
-        match root.canonicalize() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            result => pending.push(result.with_context(|| format!("failed to resolve {root:?}"))?),
-        }
-    }
-    pending.sort_unstable();
-    pending.dedup();
-    // Include hidden and nested working copies, but never descend into
-    // metadata or follow directory links beneath a configured root.
-    while let Some(dir) = pending.pop() {
-        if dir.starts_with(&source) {
-            continue;
-        }
-        for entry in fs::read_dir(&dir).with_context(|| format!("failed to inspect {dir:?}"))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let kind = entry.file_type()?;
-            if name.eq_ignore_ascii_case(MARKER) && (kind.is_dir() || kind.is_symlink()) {
-                check_dependency(&entry.path(), &source)?;
-            } else if kind.is_dir() && !name.eq_ignore_ascii_case(super::git::MARKER) {
-                pending.push(entry.path());
-            }
-        }
-    }
     Ok(())
 }
 
-fn check_dependency(hg: &Path, source: &Path) -> Result<()> {
+pub(super) fn check_dependency(hg: &Path, source: &Path) -> Result<()> {
     let marker = match hg.canonicalize() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result.with_context(|| format!("failed to resolve {hg:?}"))?,

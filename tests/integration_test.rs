@@ -1583,3 +1583,216 @@ fn remove_protects_the_link_to_a_shared_mercurial_store() {
     assert!(!out.status.success(), "{out:?}");
     assert!(alias.join(".hg/store").is_dir());
 }
+
+#[test]
+fn remove_protects_shared_git_objects_across_profiles_until_dissociated() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let side = env.base.join("other/side");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--shared",
+            source.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        &env.config,
+        format!(
+            "[main]\nroot = {:?}\n[second]\nroot = {:?}\n",
+            env.root,
+            env.base.join("other")
+        ),
+    )
+    .unwrap();
+    let out = env.confirm_removal_args(&["remove", "--profile", "main", "source"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("side"));
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+
+    git(&side, &["repack", "-a", "-d"]);
+    fs::remove_file(side.join(".git/objects/info/alternates")).unwrap();
+    let out = env.confirm_removal("source");
+    assert!(out.status.success() && !source.exists(), "{out:?}");
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+}
+
+#[test]
+fn remove_checks_hidden_git_alternates_relative_to_the_object_database() {
+    let env = Env::new();
+    let source = env.clone_repo("source repo");
+    let side = env.root.join(".hidden/side");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--shared",
+            source.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let alternates = side.join(".git/objects/info/alternates");
+    for entry in [
+        "../../../../source repo/.git/objects",
+        r#""../../../../source\040repo/.git/objects""#,
+    ] {
+        fs::write(&alternates, format!("# comment\n{entry}\n")).unwrap();
+        git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+        let out = env.confirm_removal("source repo");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("side"));
+    }
+    // Git can also consume a second path after the first quoted entry.
+    fs::write(
+        &alternates,
+        r#""missing" "../../../../source repo/.git/objects""#,
+    )
+    .unwrap();
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+    let out = env.confirm_removal("source repo");
+    assert!(!out.status.success() && source.exists(), "{out:?}");
+    fs::write(alternates, "missing\n").unwrap();
+    let out = env.confirm_removal("source repo");
+    assert!(out.status.success() && !source.exists(), "{out:?}");
+}
+
+#[test]
+fn remove_preserves_another_checkouts_separate_git_directory() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let side = env.root.join("side");
+    let admin = source.join("metadata");
+    git(
+        &env.base,
+        &[
+            "init",
+            "--separate-git-dir",
+            admin.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("side"));
+    git(&side, &["status", "--porcelain"]);
+}
+
+#[test]
+fn remove_follows_git_alternates_through_a_separate_object_store() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let middle = env.base.join("middle");
+    let side = env.root.join("side");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--shared",
+            source.to_str().unwrap(),
+            middle.to_str().unwrap(),
+        ],
+    );
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--shared",
+            "--separate-git-dir",
+            "side admin ",
+            middle.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success(), "{out:?}");
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+    let out = env.confirm_removal("side");
+    assert!(out.status.success() && !side.exists(), "{out:?}");
+    git(&source, &["cat-file", "-e", "HEAD^{commit}"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_preserves_a_symlink_to_shared_git_objects() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let side = env.root.join("side");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--shared",
+            source.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let external = env.base.join("external");
+    fs::rename(source.join(".git"), &external).unwrap();
+    std::os::unix::fs::symlink(&external, source.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&source, env.base.join("alias")).unwrap();
+    std::os::unix::fs::symlink("root/source/.git", env.base.join("pool")).unwrap();
+    for entry in ["../../../../pool/objects", "../../../../alias/.git/objects"] {
+        fs::write(side.join(".git/objects/info/alternates"), entry).unwrap();
+        git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+        let out = env.confirm_removal("source");
+        assert!(!out.status.success() && source.exists(), "{out:?}");
+    }
+}
+
+#[test]
+fn remove_allows_independent_local_git_clones() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let side = env.root.join("side");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--local",
+            source.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let out = env.confirm_removal("source");
+    assert!(out.status.success() && !source.exists(), "{out:?}");
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_protects_a_profile_alias_used_by_a_shared_clone() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let alias = env.base.join("alias");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    fs::write(
+        &env.config,
+        format!(
+            "[main]\nroot = {:?}\n[linked]\nroot = {:?}\n",
+            env.root, alias
+        ),
+    )
+    .unwrap();
+    git(&env.base, &["clone", "--shared", "alias", "root/side"]);
+    let side = env.root.join("side");
+    let alternates = side.join(".git/objects/info/alternates");
+    for entry in [
+        alias.join(".git/objects"),
+        PathBuf::from("../../../../alias/.git/objects"),
+    ] {
+        fs::write(&alternates, entry.as_os_str().as_encoded_bytes()).unwrap();
+        git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+        let out = env.confirm_removal("alias");
+        assert!(!out.status.success() && alias.exists(), "{out:?}");
+    }
+    fs::write(
+        alternates,
+        source.join(".git/objects").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let out = env.confirm_removal("alias");
+    assert!(out.status.success() && !alias.exists(), "{out:?}");
+    git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
+}
