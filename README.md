@@ -40,9 +40,17 @@ Options:
 
 Repositories can be given as `https://host/user/repo`, `ssh://...`,
 scp-like `[user@]host:user/repo`, `host/user/repo` or `user/repo` (GitHub).
-Use the repository path directly. `get` rejects `.`, `..` and standalone
-`.git` path components to avoid selecting a different checkout. A suffix
-such as `project.git` is accepted.
+Use the repository path directly. `get` rejects `.` and `..` path components.
+The host and path components cannot be named `.git` or `.hg` in any letter
+case. Names such as `project.git` and `.github` are accepted.
+
+Local searches stop at the first checkout. To keep new clones discoverable,
+`get` refuses to create a clone inside an existing Git or Mercurial checkout
+at or below the selected profile root. This check follows the physical
+destination of directory symlinks. It treats `.git` and `.hg` symlinks as
+checkout markers even if their targets are missing. Any `..` in the
+configured root must already resolve before cloning. Existing nested
+clones can still be addressed by URL.
 When run without a profile, `get -u` checks the preferred destination first,
 then searches other configured roots for an existing clone. If several
 distinct checkouts match there, use `get -u --profile NAME` to select one.

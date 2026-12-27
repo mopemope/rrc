@@ -3,6 +3,7 @@ mod hg;
 
 use crate::utils::{check_status, command, run_with_work_dir};
 use anyhow::{Context, Result, ensure, format_err};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
@@ -84,6 +85,38 @@ fn is_gitfile(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Reserve marker names even on case-insensitive filesystems.
+pub fn is_vcs_marker(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case(git::MARKER) || name.eq_ignore_ascii_case(hg::MARKER)
+}
+
+// Marker symlinks also matter before cloning: creating the destination
+// could turn a dangling link into a directory and hide its entire subtree.
+fn is_checkout_marker(path: &Path, kind: fs::FileType) -> Result<bool> {
+    Ok(kind.is_symlink()
+        || kind.is_dir()
+        || (kind.is_file()
+            && path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(git::MARKER))
+            && is_gitfile(path).with_context(|| format!("failed to inspect {path:?}"))?))
+}
+
+pub fn check_clone_parent(dir: &Path) -> Result<()> {
+    for name in [git::MARKER, hg::MARKER] {
+        let path = dir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result.with_context(|| format!("failed to inspect {path:?}"))?,
+        };
+        ensure!(
+            !is_checkout_marker(&path, meta.file_type())?,
+            "cannot clone inside checkout with marker {path:?}"
+        );
+    }
+    Ok(())
+}
+
 // Discovery prunes at the first checkout. Recursive removal would also
 // delete any unlisted checkouts below it, including those in hidden dirs.
 fn check_nested_checkouts(root: &Path) -> Result<()> {
@@ -97,19 +130,9 @@ fn check_nested_checkouts(root: &Path) -> Result<()> {
             let kind = entry.file_type()?;
             // Exempt the checkout's own markers, but still inspect their
             // contents (e.g. a separate checkout under .git/hooks).
-            let git_marker = name.eq_ignore_ascii_case(git::MARKER);
-            if dir != root && (git_marker || name.eq_ignore_ascii_case(hg::MARKER)) {
-                // A checkout can store its metadata elsewhere. Preserve
-                // marker symlinks without traversing their targets.
-                let marker = kind.is_symlink()
-                    || kind.is_dir()
-                    || (git_marker
-                        && kind.is_file()
-                        && is_gitfile(&entry.path()).with_context(|| {
-                            format!("failed to inspect {}", entry.path().display())
-                        })?);
+            if dir != root && is_vcs_marker(&name) {
                 ensure!(
-                    !marker,
+                    !is_checkout_marker(&entry.path(), kind)?,
                     "cannot remove {root:?}: nested checkout at {dir:?}"
                 );
             } else if kind.is_dir() {
