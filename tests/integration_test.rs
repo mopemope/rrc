@@ -636,3 +636,66 @@ fn removing_a_symlink_profile_root_unlinks_only_the_named_alias() {
     assert!(!link.exists());
     git(&side, &["status", "--porcelain"]);
 }
+
+#[test]
+fn get_rejects_paths_that_collapse_onto_another_checkout() {
+    let env = Env::new();
+    let repo = env.clone_repo("github.com/team/project");
+    for url in [
+        "https://github.com/team/other/../project",
+        "ssh://git@github.com/team/%2e/project",
+        "git@github.com:team/project/.git",
+        "https://github.com/team/project/.git/",
+    ] {
+        let out = env.rrc(&["get", "-u", url]);
+        assert!(!out.status.success(), "{url}: {out:?}");
+        assert!(out.stdout.is_empty(), "{url}: {out:?}");
+        assert!(!repo.join(".git/FETCH_HEAD").exists());
+    }
+}
+
+#[test]
+fn get_update_searches_other_roots_when_a_file_blocks_the_preferred_path() {
+    let env = Env::new();
+    let repo = env.clone_repo("github.com/team/project");
+    let preferred = env.base.join("preferred");
+    fs::create_dir_all(preferred.join("github.com")).unwrap();
+    let notes = preferred.join("github.com/team");
+    fs::write(&notes, "notes").unwrap();
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {preferred:?}\n[old]\nroot = {:?}\n",
+            env.root
+        ),
+    )
+    .unwrap();
+
+    let out = env.rrc(&["get", "-u", "-p", "default", "team/project"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join(".git/FETCH_HEAD").exists());
+
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains(&format!("update {}", repo.display())));
+    assert!(repo.join(".git/FETCH_HEAD").is_file());
+    assert_eq!(fs::read_to_string(notes).unwrap(), "notes");
+}
+
+#[test]
+fn get_update_skips_a_profile_root_that_is_a_file() {
+    let env = Env::new();
+    let repo = env.clone_repo("github.com/team/project");
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {:?}\n[old]\nroot = {:?}\n",
+            env.config, env.root
+        ),
+    )
+    .unwrap();
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(repo.join(".git/FETCH_HEAD").is_file());
+}
