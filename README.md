@@ -61,8 +61,15 @@ On Unix, commands started in a checkout receive its physical absolute
 path in `PWD`. The command and arguments after `each --` are passed
 directly to the OS, including non-UTF-8 filenames.
 `--exact` on `list`, `update` and `each` matches whole trailing path components
-such as `project`, `team/project` or `host/team/project`. The positional queries
-for `look` and `remove` support fuzzy matching. Local searches skip hidden
+such as `project`, `team/project` or `host/team/project`. On Unix, `--exact`
+also accepts non-UTF-8 paths. When profiles overlap, a query can match any
+of their relative paths. Each physical checkout is selected only once.
+Use `--profile NAME` to search only within that profile.
+
+`look` opens the best match. `remove` prompts for all matches in the same
+order. An exact relative path ranks first, followed by whole trailing path
+components, prefixes and other fuzzy matches. For example, `look app`
+prefers `host/team/app` over `app-tools`. Local searches skip hidden
 directories below a configured root. Use `get -u` with the URL to update a
 hidden repository such as `org/.github`.
 `remove` asks for confirmation for each repository (default: no).

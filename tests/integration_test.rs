@@ -1144,3 +1144,160 @@ fn update_rejects_a_copy_of_another_linked_worktrees_gitfile() {
     git(&linked, &["diff", "--exit-code", "HEAD", "origin/main"]);
     git(&linked, &["diff", "--exit-code"]);
 }
+
+#[test]
+fn overlapping_profiles_keep_qualified_queries_and_run_once() {
+    let env = Env::new();
+    let repo = env.clone_repo("host/team/app");
+    let team = env.root.join("host/team");
+    fs::write(
+        &env.config,
+        format!(
+            "[outer]\nroot = {:?}\n[team]\nroot = {team:?}\n[direct]\nroot = {repo:?}\n",
+            env.root
+        ),
+    )
+    .unwrap();
+    for query in ["host/team/app", "team/app", "app"] {
+        let list = env.rrc(&["list", "--exact", query]);
+        assert!(list.status.success(), "{list:?}");
+        assert_eq!(
+            stdout(&list).lines().collect::<Vec<_>>(),
+            [repo.to_str().unwrap()]
+        );
+        let out = env.rrc(&[
+            "each",
+            "--exact",
+            query,
+            "--",
+            "sh",
+            "-c",
+            "echo run >> count",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join("count")).unwrap(),
+        "run\nrun\nrun\n"
+    );
+    let out = env.rrc(&["update", "--exact", "host/team/app"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(repo.join(".git/FETCH_HEAD").exists());
+    let out = env.rrc(&["list", "-p", "team", "-e", "host/team/app"]);
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let out = env.rrc(&["remove", "team/app"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).matches("do you want").count(), 1);
+    assert!(repo.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn look_and_remove_rank_whole_trailing_components_before_partial_matches() {
+    let env = Env::new();
+    let partial = env.clone_repo("app-tools");
+    let exact = env.clone_repo("host/team/app");
+    for query in ["app", "app/", "team/./app"] {
+        let out = env
+            .command(&["look", query])
+            .env("SHELL", "/bin/pwd")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            Path::new(stdout(&out).trim()),
+            exact.canonicalize().unwrap()
+        );
+    }
+    let preview = env.rrc(&["remove", "app/"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        stdout(&preview).lines().next().unwrap(),
+        format!("{exact:?}")
+    );
+    let out = env.confirm_removal("app");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!exact.exists() && partial.exists(), "{out:?}");
+    assert_eq!(stdout(&out).matches("do you want").count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn exact_filters_preserve_native_path_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let name = OsStr::from_bytes(b"app-\xff");
+    let repo = env.root.join(name);
+    let other = env.root.join("app-�");
+    for path in [&repo, &other] {
+        fs::create_dir_all(path.join(".git")).unwrap();
+    }
+    let out = env.command(&["list", "-e"]).arg(name).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, [repo.as_os_str().as_bytes(), b"\n"].concat());
+    let out = env
+        .command(&["each", "-e"])
+        .arg(name)
+        .args(["--", "touch", "selected"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(repo.join("selected").exists());
+    assert!(!other.join("selected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_second_alias_uses_the_matching_name_once() {
+    let env = Env::new();
+    let repo = env.clone_repo("project");
+    let first = env.base.join("a-alias");
+    let second = env.base.join("alias");
+    for link in [&first, &second] {
+        std::os::unix::fs::symlink(&repo, link).unwrap();
+    }
+    fs::write(
+        &env.config,
+        format!("[one]\nroot = {first:?}\n[two]\nroot = {second:?}\n"),
+    )
+    .unwrap();
+    let out = env.confirm_removal("alias");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).matches("do you want").count(), 1);
+    assert!(!second.is_symlink());
+    assert!(first.is_symlink() && repo.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn literal_name_outranks_a_lossy_fuzzy_match() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let literal = env.root.join("app-�");
+    let non_utf8 = env.root.join(OsStr::from_bytes(b"app-\x80"));
+    for repo in [&literal, &non_utf8] {
+        fs::create_dir_all(repo.join(".git")).unwrap();
+    }
+    let out = env.rrc(&["remove", "app-�"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).lines().next().unwrap(), format!("{literal:?}"));
+    assert_eq!(stdout(&out).matches("do you want").count(), 2);
+}
+
+#[test]
+fn empty_exact_filters_still_select_nothing() {
+    let env = Env::new();
+    let repo = env.clone_repo("project");
+    for args in [
+        &["list", "--exact", ""][..],
+        &["update", "--exact="],
+        &["each", "-e", "", "--", "touch", "ran"],
+    ] {
+        let out = env.rrc(args);
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    }
+    assert!(!repo.join(".git/FETCH_HEAD").exists());
+    assert!(!repo.join("ran").exists());
+}
