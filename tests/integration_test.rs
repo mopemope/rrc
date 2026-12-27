@@ -699,3 +699,110 @@ fn get_update_skips_a_profile_root_that_is_a_file() {
     assert!(out.status.success(), "{out:?}");
     assert!(repo.join(".git/FETCH_HEAD").is_file());
 }
+
+#[test]
+fn remove_preserves_nested_checkouts_hidden_from_list() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let inner = outer.join(".local/work/inner");
+    fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    fs::write(inner.join("notes"), "uncommitted").unwrap();
+    let listed = env.rrc(&["list"]);
+    assert_eq!(stdout(&listed).trim(), outer.to_str().unwrap());
+
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inner"));
+    assert_eq!(fs::read(inner.join("notes")).unwrap(), b"uncommitted");
+    git(&outer, &["status", "--porcelain"]);
+    git(&inner, &["status", "--porcelain"]);
+}
+
+#[test]
+fn remove_preserves_worktree_registration_inside_another_checkout() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let outer = env.root.join("outer");
+    fs::create_dir_all(outer.join(".hg")).unwrap();
+    let linked = outer.join("linked");
+    git(
+        &main,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    git(&linked, &["status", "--porcelain"]);
+    assert!(outer.join(".hg").is_dir());
+}
+
+#[test]
+fn remove_preserves_nested_mercurial_checkout() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let inner = outer.join("subproject/.hg");
+    fs::create_dir_all(&inner).unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(inner.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_ignores_ordinary_marker_files_and_does_not_follow_directory_links() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let other = env.clone_repo("other");
+    let docs = outer.join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join(".git"), "plain").unwrap();
+    fs::write(docs.join(".hg"), "ordinary text").unwrap();
+    std::os::unix::fs::symlink(&other, docs.join("link")).unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!outer.exists());
+    git(&other, &["status", "--porcelain"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_preserves_a_checkout_with_symlinked_git_metadata() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let inner = outer.join("inner");
+    let store = env.base.join("metadata");
+    fs::create_dir(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    fs::rename(inner.join(".git"), &store).unwrap();
+    std::os::unix::fs::symlink(store, inner.join(".git")).unwrap();
+    fs::write(inner.join("notes"), "keep").unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read(inner.join("notes")).unwrap(), b"keep");
+    git(&inner, &["status", "--porcelain"]);
+}
+
+#[test]
+fn remove_preserves_a_hooks_checkout_in_the_git_directory() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let hooks = outer.join(".git/hooks/tools");
+    fs::create_dir_all(&hooks).unwrap();
+    git(&hooks, &["init", "-q"]);
+    fs::write(hooks.join("script"), "keep").unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(fs::read(hooks.join("script")).unwrap(), b"keep");
+}
+
+#[test]
+fn remove_checks_marker_names_case_insensitively() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let marker = outer.join("inner/.GiT");
+    fs::create_dir_all(&marker).unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(marker.is_dir());
+}

@@ -55,7 +55,14 @@ such as `project`, `team/project` or `host/team/project`. The positional queries
 for `look` and `remove` support fuzzy matching. Local searches skip hidden
 directories below a configured root. Use `get -u` with the URL to update a
 hidden repository such as `org/.github`.
-`remove` asks for confirmation for each repository (default: no). When Git
+`remove` asks for confirmation for each repository (default: no).
+Local searches stop at the first checkout. To avoid deleting unlisted work,
+`remove` refuses to delete a checkout containing another Git or Mercurial
+checkout, including initialized Git submodules and checkouts in hidden
+directories. The check also covers metadata directories, treats marker
+names case-insensitively and preserves symlinks named `.git` or `.hg`.
+Move or remove nested checkouts separately first.
+When Git
 worktrees share a repository, Git handles removal. A linked worktree must be
 clean and unlocked, and the main checkout can be removed after its linked
 worktrees have been removed. If a profile points directly to a checkout, its
