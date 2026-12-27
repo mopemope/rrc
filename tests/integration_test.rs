@@ -862,3 +862,133 @@ fn each_forwards_native_arguments_without_loss() {
     assert!(repo.join(name).is_file());
     assert!(!repo.join("notes-�").exists());
 }
+
+#[test]
+fn unknown_profile_keys_cannot_redirect_commands_to_the_default_root() {
+    let env = Env::new();
+    let repo = env.root.join("unintended");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for (key, value) in [("roots", "'elsewhere'"), ("host", "['github.com']")] {
+        fs::write(&env.config, format!("[work]\n{key} = {value}\n")).unwrap();
+        let out = env
+            .command(&["each", "-p", "work", "--", "touch", "ran"])
+            .env("RRC_ROOT", &env.root)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!repo.join("ran").exists());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(key));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn default_config_distinguishes_absence_from_a_broken_link() {
+    let env = Env::new();
+    let repo = env.root.join("project");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rrc"))
+            .env_remove("RRC_CONFIG")
+            .env("HOME", &env.base)
+            .env("RRC_ROOT", &env.root)
+            .arg("list")
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).trim(), repo.to_str().unwrap());
+    let config = env.base.join("rrc.toml");
+    std::os::unix::fs::symlink("missing.toml", &config).unwrap();
+    let out = run();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("rrc.toml"));
+    fs::write(env.base.join("missing.toml"), "# no profiles").unwrap();
+    let out = run();
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn get_update_requires_a_profile_for_distinct_fallback_clones() {
+    let env = Env::new();
+    let a = env.clone_repo("a/github.com/team/project");
+    let b = env.clone_repo("b/github.com/team/project");
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {:?}\n[a]\nroot = {:?}\n[b]\nroot = {:?}\n",
+            env.root.join("preferred"),
+            env.root.join("a"),
+            env.root.join("b")
+        ),
+    )
+    .unwrap();
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--profile"));
+    assert!(!a.join(".git/FETCH_HEAD").exists());
+    assert!(!b.join(".git/FETCH_HEAD").exists());
+    let out = env.rrc(&["get", "-u", "-p", "b", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(b.join(".git/FETCH_HEAD").is_file());
+    assert!(!a.join(".git/FETCH_HEAD").exists());
+    let preferred = env.clone_repo("preferred/github.com/team/project");
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(preferred.join(".git/FETCH_HEAD").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn get_update_accepts_multiple_fallback_paths_to_one_checkout() {
+    let env = Env::new();
+    let repo = env.clone_repo("github.com/team/project");
+    let alias = env.base.join("alias");
+    std::os::unix::fs::symlink(&env.root, &alias).unwrap();
+    fs::write(
+        &env.config,
+        format!("[a]\nroot = {alias:?}\n[b]\nroot = {:?}\n", env.root),
+    )
+    .unwrap();
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).matches("update ").count(), 1);
+    assert!(repo.join(".git/FETCH_HEAD").is_file());
+}
+
+#[test]
+fn top_level_hosts_array_is_not_a_profile_root() {
+    let env = Env::new();
+    fs::create_dir_all(env.base.join("github.com/project/.git")).unwrap();
+    fs::write(&env.config, "hosts = ['github.com']\n").unwrap();
+    let out = env
+        .command(&["each", "--", "touch", "ran"])
+        .current_dir(&env.base)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hosts"));
+    assert!(!env.base.join("github.com/project/ran").exists());
+}
+
+#[test]
+fn get_update_prefers_the_host_route_over_an_explicit_profile() {
+    let env = Env::new();
+    let routed = env.clone_repo("a/github.com/team/project");
+    let other = env.clone_repo("b/github.com/team/project");
+    fs::write(
+        &env.config,
+        format!(
+            "[b]\nroot = {:?}\nhosts = ['github.com']\n[a]\nroot = {:?}\nhosts = ['GITHUB.COM']\n",
+            env.root.join("b"),
+            env.root.join("a")
+        ),
+    )
+    .unwrap();
+    let out = env.rrc(&["get", "-u", "--profile", "b", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(routed.join(".git/FETCH_HEAD").is_file());
+    assert!(!other.join(".git/FETCH_HEAD").exists());
+}

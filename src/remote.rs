@@ -241,12 +241,24 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
     }
 
     let mut destination = None;
-    let mut existing = None;
+    let mut existing: Option<(VCSBackend, PathBuf)> = None;
     for root in roots {
         let (path, vcs) = remote.locate(root)?;
         if let Some(vcs) = vcs {
-            existing = Some((vcs, path));
-            break;
+            // The preferred root is first and authoritative. Other roots
+            // have equal priority, even when their paths sort differently.
+            if let Some((_, other)) = &existing {
+                anyhow::ensure!(
+                    other.canonicalize()? == path.canonicalize()?,
+                    "multiple checkouts at {other:?} and {path:?}; select a profile with --profile"
+                );
+            } else {
+                existing = Some((vcs, path));
+            }
+            if Some(root) == preferred {
+                break;
+            }
+            continue;
         }
         if Some(root) == preferred {
             destination = Some(path);

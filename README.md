@@ -44,7 +44,9 @@ Use the repository path directly. `get` rejects `.`, `..` and standalone
 `.git` path components to avoid selecting a different checkout. A suffix
 such as `project.git` is accepted.
 When run without a profile, `get -u` checks the preferred destination first,
-then searches other configured roots for an existing clone.
+then searches other configured roots for an existing clone. If several
+distinct checkouts match there, use `get -u --profile NAME` to select one.
+Multiple paths to the same checkout count as one match.
 
 `update` and `each` run in parallel and exit with an error if any repository
 failed. The output of `update` is printed as one block per repository.
@@ -73,6 +75,8 @@ directory name can be used as the query. Removing a profile root that is a
 symlink unlinks that name and retains the checkout it references.
 
 The config file can also be set with `RRC_CONFIG`, and the default root with `RRC_ROOT`.
+An absent `~/rrc.toml` allows the default root. A broken link at that path
+or a missing explicitly selected config causes an error.
 
 For how to use this tool, [ghq-handbook][2] will be helpful.
 
@@ -80,7 +84,12 @@ For how to use this tool, [ghq-handbook][2] will be helpful.
 
 `rrc` provides a simple toml-style configuration file.
 
-The configuration file can set profile name in the section. You can then select a profile with command line options. And you can also set host filters. If you set a host filter, it will be enabled across profiles.
+Define each profile as a TOML table. Use `--profile NAME` to select it.
+Profiles accept only `root` and `hosts`. Unknown keys cause an error before
+any command runs. Omitting `root` uses the default root. Put `hosts` inside a
+profile table. Host filters take precedence over `--profile` for clone
+destinations. If several profiles claim the same host, the first profile
+in lexicographic order wins.
 
 ```toml
 # default profile
