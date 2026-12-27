@@ -49,8 +49,9 @@ Local searches stop at the first checkout. To keep new clones discoverable,
 at or below the selected profile root. This check follows the physical
 destination of directory symlinks. It treats `.git` and `.hg` symlinks as
 checkout markers even if their targets are missing. Any `..` in the
-configured root must already resolve before cloning. Existing nested
-clones can still be addressed by URL.
+configured root must already resolve before cloning. The same protection
+applies to bare repositories and separate Git directories at or below the
+profile root. Existing nested clones can still be addressed by URL.
 When run without a profile, `get -u` checks the preferred destination first,
 then searches other configured roots for an existing clone. If several
 distinct checkouts match there, use `get -u --profile NAME` to select one.
@@ -87,6 +88,12 @@ checkout, including initialized Git submodules and checkouts in hidden
 directories. The check also covers metadata directories, treats marker
 names case-insensitively and preserves symlinks named `.git` or `.hg`.
 Move or remove nested checkouts separately first.
+The check also protects nested bare repositories and separate Git
+directories, including those without a `.git` suffix. As a precaution,
+rrc treats a `HEAD` file or symlink alongside either a `commondir` pointer
+or both `objects` and `refs` directories as Git storage.
+Bare repositories remain outside the list of
+working copies managed by `list`, `update`, `each`, `look` and `remove`.
 
 Before removal, `remove` checks all configured roots for
 other working copies that depend on it, even with `--profile`. This covers
@@ -95,10 +102,10 @@ separate Git directories and Mercurial `hg share` stores. Remove dependent
 copies or make them independent first. For Git, an alternates entry still
 counts as a dependency after repacking.
 
-The scan includes hidden and nested working copies, skips VCS metadata
-directories and does not follow directory links below a root. It can take
-time on large trees. Check for dependents outside these roots and in bare
-repositories manually before removal. If the scan cannot read a directory
+The scan includes hidden and nested working copies and bare Git repositories.
+It skips `.git` and `.hg` directories and does not follow directory links
+below a root. It can take time on large trees. Check for dependents outside
+these roots manually before removal. If the scan cannot read a directory
 or verify a Git path file (including files over 1 MiB), removal stops.
 An empty `.hg` directory alone is insufficient for removal. A checkout with
 both Git and Mercurial metadata must be handled manually.
