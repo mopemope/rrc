@@ -50,14 +50,17 @@ impl VCSBackend {
 
     /// Updates the local repository at `path`.
     pub fn update(&self, path: &Path) -> Result<()> {
-        run_with_work_dir(self.update_command(), path)
+        run_with_work_dir(self.update_command(path)?, path)
     }
 
-    /// The command that updates a local repository of this backend.
-    pub fn update_command(&self) -> &'static [&'static str] {
+    /// Validate the target for both batch updates and get -u.
+    pub fn update_command(&self, path: &Path) -> Result<&'static [&'static str]> {
         match self {
-            VCSBackend::GitBackend => git::UPDATE_CMD,
-            VCSBackend::MercurialBackend => hg::UPDATE_CMD,
+            VCSBackend::GitBackend => {
+                git::verify_checkout(path)?;
+                Ok(git::UPDATE_CMD)
+            }
+            VCSBackend::MercurialBackend => Ok(hg::UPDATE_CMD),
         }
     }
 }

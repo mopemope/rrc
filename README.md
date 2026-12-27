@@ -50,6 +50,11 @@ Multiple paths to the same checkout count as one match.
 
 `update` and `each` run in parallel and exit with an error if any repository
 failed. The output of `update` is printed as one block per repository.
+Before a Git pull (`update` or `get -u`) or checkout removal, rrc checks
+that the selected directory is the worktree root for its own `.git` marker.
+It stops that operation if Git would fall back to an enclosing checkout,
+if `core.worktree` points elsewhere, or if a linked worktree's registration
+does not point back to the selected directory.
 Child commands use the selected checkout even when invoked from a Git hook
 that sets `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`.
 On Unix, commands started in a checkout receive its physical absolute
