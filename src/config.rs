@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -15,6 +15,7 @@ pub struct Config<'a> {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RepositoryConfig {
     #[serde(default = "default_root")]
     pub root: PathBuf,
@@ -78,18 +79,28 @@ pub fn parse_config<'a>(explicit: Option<&Path>) -> Result<Config<'a>> {
         .map(Path::to_owned)
         .unwrap_or_else(|| env::home_dir().unwrap_or_default().join("rrc.toml"));
     let config_toml = match fs::read_to_string(&path) {
-        Err(e) if explicit.is_none() && e.kind() == ErrorKind::NotFound => return Ok(config),
+        // Reading a dangling symlink also returns NotFound. Only a truly
+        // absent implicit config should enable the default repository root.
+        Err(e)
+            if explicit.is_none()
+                && e.kind() == ErrorKind::NotFound
+                && fs::symlink_metadata(&path)
+                    .is_err_and(|err| err.kind() == ErrorKind::NotFound) =>
+        {
+            return Ok(config);
+        }
         result => result.with_context(|| format!("failed to read config: {}", path.display()))?,
     };
 
-    let repos: HashMap<String, RepositoryConfig> = from_str(&config_toml)
+    // Require a table per profile. Serde can otherwise deserialize arrays
+    // as positional struct fields, interpreting e.g. hosts = ["host"] as a root.
+    // Sorted profiles also keep duplicate host routing deterministic.
+    let profiles: BTreeMap<String, toml::Table> = from_str(&config_toml)
         .with_context(|| format!("failed to parse config: {}", path.display()))?;
-
-    // Iterate in a stable (sorted) order so that a host listed in several
-    // profiles always resolves to the same root.
-    let mut names: Vec<&String> = repos.keys().collect();
-    names.sort();
-    for repo_conf in names.into_iter().map(|name| &repos[name]) {
+    let mut repos = HashMap::new();
+    for (name, table) in profiles {
+        let repo_conf = RepositoryConfig::deserialize(table)
+            .with_context(|| format!("invalid profile {name:?} in {}", path.display()))?;
         let root = &repo_conf.root;
         anyhow::ensure!(
             !root.as_os_str().is_empty(),
@@ -102,6 +113,7 @@ pub fn parse_config<'a>(explicit: Option<&Path>) -> Result<Config<'a>> {
                 .entry(host.to_ascii_lowercase())
                 .or_insert_with(|| root.to_owned());
         }
+        repos.insert(name, repo_conf);
     }
     config.repos = repos;
 
