@@ -992,3 +992,155 @@ fn get_update_prefers_the_host_route_over_an_explicit_profile() {
     assert!(routed.join(".git/FETCH_HEAD").is_file());
     assert!(!other.join(".git/FETCH_HEAD").exists());
 }
+
+fn push_change(env: &Env, relpath: &str) {
+    let work = env.base.join("work").join(relpath);
+    let upstream = env.base.join("upstream").join(relpath);
+    fs::write(work.join("incoming"), "upstream").unwrap();
+    git(&work, &["add", "incoming"]);
+    git(&work, &["commit", "-qm", "add incoming"]);
+    git(
+        &work,
+        &[
+            "push",
+            "-q",
+            upstream.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+}
+
+#[test]
+fn update_never_pulls_an_enclosing_checkout() {
+    let env = Env::new();
+    let parent = env.clone_repo("parent");
+    push_change(&env, "parent");
+    let root = parent.join("repos");
+    fs::create_dir_all(root.join("github.com/team/project/.git")).unwrap();
+    fs::write(&env.config, format!("[default]\nroot = {root:?}\n")).unwrap();
+
+    for args in [
+        ["update", "--exact", "project"],
+        ["get", "-u", "team/project"],
+    ] {
+        let out = env.rrc(&args);
+        assert!(!parent.join("incoming").exists(), "{out:?}");
+        assert!(!parent.join(".git/FETCH_HEAD").exists(), "{out:?}");
+        assert!(!out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn update_rejects_a_different_configured_worktree() {
+    let env = Env::new();
+    let relpath = "github.com/team/project";
+    let selected = env.clone_repo(relpath);
+    push_change(&env, relpath);
+    let other = env.base.join("other");
+    fs::create_dir(&other).unwrap();
+    git(
+        &selected,
+        &["config", "core.worktree", other.to_str().unwrap()],
+    );
+
+    for args in [
+        ["update", "--exact", "project"],
+        ["get", "-u", "team/project"],
+    ] {
+        let out = env.rrc(&args);
+        assert!(!other.join("incoming").exists(), "{out:?}");
+        assert!(!selected.join(".git/FETCH_HEAD").exists(), "{out:?}");
+        assert!(!out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn remove_rejects_metadata_belonging_to_another_worktree() {
+    let env = Env::new();
+    let selected = env.clone_repo("selected");
+    let other = env.base.join("other");
+    fs::create_dir(&other).unwrap();
+    git(
+        &selected,
+        &["config", "core.worktree", other.to_str().unwrap()],
+    );
+    let out = env.confirm_removal("selected");
+    assert!(selected.join(".git/objects").is_dir(), "{out:?}");
+    assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
+fn update_rejects_a_checkout_below_the_configured_worktree_root() {
+    let env = Env::new();
+    let selected = env.clone_repo("project");
+    git(
+        &selected,
+        &["config", "core.worktree", env.root.to_str().unwrap()],
+    );
+    let out = env.rrc(&["update", "-e", "project"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("worktree root"));
+    assert!(!selected.join(".git/FETCH_HEAD").exists());
+}
+
+#[test]
+fn update_accepts_a_linked_worktree_and_pulls_into_it() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let linked = env.root.join("github.com/team/linked");
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--track",
+            "-b",
+            "topic",
+            linked.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    push_change(&env, "main");
+    let out = env.rrc(&["get", "-u", "team/linked"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(linked.join("incoming")).unwrap(), b"upstream");
+    assert!(!main.join("incoming").exists());
+    // Git accepts a registration with or without a final newline.
+    let registration = main.join(".git/worktrees/linked/gitdir");
+    let saved = fs::read(&registration).unwrap();
+    for ending in [b"".as_slice(), b"\r\n"] {
+        fs::write(&registration, [saved.trim_ascii_end(), ending].concat()).unwrap();
+        let out = env.rrc(&["update", "--exact", "linked"]);
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn update_rejects_a_copy_of_another_linked_worktrees_gitfile() {
+    let env = Env::new();
+    let main = env.clone_repo("main");
+    let linked = env.root.join("linked");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--track",
+            "-b",
+            "topic",
+            linked.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    let copy = env.root.join("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(linked.join(".git"), copy.join(".git")).unwrap();
+    push_change(&env, "main");
+
+    let out = env.rrc(&["update", "--exact", "copy"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!copy.join("incoming").exists());
+    git(&linked, &["diff", "--exit-code", "HEAD", "origin/main"]);
+    git(&linked, &["diff", "--exit-code"]);
+}

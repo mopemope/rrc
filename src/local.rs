@@ -148,7 +148,7 @@ fn run_parallel(
 /// Runs the update command of `repo` and prints its output as one block, so
 /// that the outputs of updates running in parallel do not interleave.
 fn update_repository(repo: &LocalRepository) -> Result<()> {
-    let output = output_with_work_dir(repo.backend.update_command(), &repo.path);
+    let output = output_with_work_dir(repo.backend.update_command(&repo.path)?, &repo.path);
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
