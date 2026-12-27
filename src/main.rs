@@ -58,7 +58,7 @@ enum Commands {
 
         /// Perform an exact match
         #[arg(short, long, value_name = "query")]
-        exact: Option<String>,
+        exact: Option<OsString>,
     },
     /// Update local repositories
     Update {
@@ -68,7 +68,7 @@ enum Commands {
 
         /// Perform an exact match
         #[arg(short, long, value_name = "query")]
-        exact: Option<String>,
+        exact: Option<OsString>,
     },
     /// Look local repository
     Look {
@@ -102,7 +102,7 @@ enum Commands {
 
         /// Perform an exact match
         #[arg(short, long, value_name = "query")]
-        exact: Option<String>,
+        exact: Option<OsString>,
 
         /// Run command
         #[arg(raw = true, required = true, value_name = "command")]
@@ -192,7 +192,7 @@ mod tests {
                 ..
             } => {
                 assert!(dry_run);
-                assert_eq!(exact.as_deref(), Some("foo"));
+                assert_eq!(exact, Some(OsString::from("foo")));
                 assert_eq!(command, vec!["git", "-v"]);
             }
             _ => panic!("unexpected subcommand"),

@@ -6,7 +6,7 @@ use crate::vcs::{VCSBackend, detect_vcs_from_dir};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -49,8 +49,50 @@ fn scan_dir(root: &Path, dir: &Path) -> Result<Vec<LocalRepository>> {
     Ok(children?.into_iter().flatten().collect())
 }
 
+enum Query<'a> {
+    Exact(Option<&'a OsStr>),
+    Fuzzy(&'a str),
+}
+
+// Earlier variants take priority. Preserve scan order within each group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchRank {
+    Full,
+    Suffix,
+    Prefix,
+    Subsequence,
+}
+
+impl Query<'_> {
+    fn rank(&self, path: &Path) -> Option<MatchRank> {
+        match self {
+            Self::Exact(None) => Some(MatchRank::Full),
+            Self::Exact(Some(query)) => {
+                (!query.is_empty() && path.ends_with(query)).then_some(MatchRank::Suffix)
+            }
+            // Compare native path components before fuzzy text matching.
+            // This handles trailing separators and distinguishes non-UTF-8
+            // names from names containing the Unicode replacement character.
+            Self::Fuzzy(query) if path == Path::new(query) => Some(MatchRank::Full),
+            Self::Fuzzy(query) if path.ends_with(query) => Some(MatchRank::Suffix),
+            Self::Fuzzy(query) => {
+                let text = path.to_string_lossy();
+                if text.starts_with(query) {
+                    return Some(MatchRank::Prefix);
+                }
+                let mut chars = text.chars();
+                query
+                    .chars()
+                    .all(|q| chars.any(|c| c == q))
+                    .then_some(MatchRank::Subsequence)
+            }
+        }
+    }
+}
+
 fn walk_repositories<'a>(
     roots: impl IntoIterator<Item = &'a Path>,
+    query: Query<'_>,
 ) -> Result<Vec<LocalRepository>> {
     let roots: BTreeSet<_> = roots
         .into_iter()
@@ -58,7 +100,7 @@ fn walk_repositories<'a>(
             expand_home(root).with_context(|| format!("failed to expand {}", root.display()))
         })
         .collect::<Result<_>>()?;
-    let mut result: Vec<LocalRepository> = Vec::new();
+    let mut result: Vec<(MatchRank, usize, LocalRepository)> = Vec::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     for root in roots {
         // Use the physical root for identity, but keep the configured spelling for output.
@@ -66,60 +108,52 @@ fn walk_repositories<'a>(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             res => res.with_context(|| format!("failed to resolve {}", root.display()))?,
         };
-        for repo in scan_dir(&root, &root)? {
+        for mut repo in scan_dir(&root, &root)? {
             let key = physical.join(&repo.relpath);
+            let depth = repo.relpath.components().count();
+            if depth == 0
+                && let Some(name) = repo.path.file_name().or_else(|| physical.file_name())
+            {
+                repo.relpath = PathBuf::from(name);
+            }
+            // A checkout can have several profile-relative names. Match
+            // before deduplication, preferring the innermost root on ties.
+            let Some(rank) = query.rank(&repo.relpath) else {
+                continue;
+            };
             if let Some(&i) = index.get(&key) {
-                if repo.relpath.components().count() < result[i].relpath.components().count() {
-                    result[i] = repo;
+                let (old_rank, old_depth, _) = &result[i];
+                if (rank, depth) < (*old_rank, *old_depth) {
+                    result[i] = (rank, depth, repo);
                 }
             } else {
                 index.insert(key, result.len());
-                result.push(repo);
+                result.push((rank, depth, repo));
             }
         }
     }
-    // Keep the innermost root during deduplication. A checkout rooted at
-    // itself has depth zero, but still needs a name for subsequent queries.
-    for (physical, i) in index {
-        let repo = &mut result[i];
-        if repo.relpath.as_os_str().is_empty()
-            && let Some(name) = repo.path.file_name().or_else(|| physical.file_name())
-        {
-            repo.relpath = PathBuf::from(name);
-        }
+    if matches!(query, Query::Fuzzy(_)) {
+        result.sort_by_key(|(rank, _, _)| *rank);
     }
-    Ok(result)
-}
-
-enum Query<'a> {
-    Exact(Option<&'a str>),
-    Fuzzy(&'a str),
+    Ok(result.into_iter().map(|(_, _, repo)| repo).collect())
 }
 
 fn each_repo(
     config: &Config<'_>,
     query: Query<'_>,
-    f: impl FnOnce(&[&LocalRepository]) -> Result<()>,
+    f: impl FnOnce(&[LocalRepository]) -> Result<()>,
 ) -> Result<()> {
     let repos = match config.profile {
-        Some(profile) => walk_repositories([config.profile(profile)?.root.as_path()])?,
-        None => walk_repositories(config.roots())?,
+        Some(profile) => walk_repositories([config.profile(profile)?.root.as_path()], query)?,
+        None => walk_repositories(config.roots(), query)?,
     };
-    let matches = match query {
-        Query::Exact(None) => repos.iter().collect(),
-        Query::Exact(Some(query)) => repos
-            .iter()
-            .filter(|repo| !query.is_empty() && repo.relpath.ends_with(query))
-            .collect(),
-        Query::Fuzzy(query) => fuzzy_search(&repos, query),
-    };
-    f(&matches)
+    f(&repos)
 }
 
 /// Runs `run` for each repository in parallel, logging each failure.
 /// Returns an error if `run` failed for any repository.
 fn run_parallel(
-    repos: &[&LocalRepository],
+    repos: &[LocalRepository],
     label: &str,
     run: impl Fn(&LocalRepository) -> Result<()> + Sync,
 ) -> Result<()> {
@@ -163,7 +197,7 @@ fn update_repository(repo: &LocalRepository) -> Result<()> {
     Ok(())
 }
 
-pub fn list(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+pub fn list(config: &Config<'_>, exact: Option<&OsStr>) -> Result<()> {
     each_repo(config, Query::Exact(exact), |repos| {
         let mut stdout = io::BufWriter::new(io::stdout().lock());
         for repo in repos {
@@ -175,7 +209,7 @@ pub fn list(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
     })
 }
 
-pub fn update(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+pub fn update(config: &Config<'_>, exact: Option<&OsStr>) -> Result<()> {
     each_repo(config, Query::Exact(exact), |repos| {
         run_parallel(repos, "update", update_repository)
     })
@@ -212,7 +246,7 @@ pub fn remove(config: &Config<'_>, query: &str) -> Result<()> {
 
 pub fn each_exec(
     config: &Config<'_>,
-    exact: Option<&str>,
+    exact: Option<&OsStr>,
     cmd: &[OsString],
     dry_run: bool,
 ) -> Result<()> {
@@ -243,97 +277,34 @@ pub fn each_exec(
     })
 }
 
-fn fuzzy_search<'a>(entries: &'a [LocalRepository], query: &str) -> Vec<&'a LocalRepository> {
-    if query.is_empty() {
-        // Return the all entries.
-        return entries.iter().collect();
-    }
-
-    /// Check if entries contain the query characters with correct order.
-    fn is_fuzzily_matched(s: &str, query: &str) -> bool {
-        let mut iter = s.chars();
-        for q in query.chars() {
-            loop {
-                match iter.next() {
-                    None => return false,
-                    Some(c) if c == q => break,
-                    Some(_) => {}
-                }
-            }
-        }
-        true
-    }
-
-    // Filter entries by the query.
-    let mut filtered = entries
-        .iter()
-        .filter(|repo| is_fuzzily_matched(&repo.relpath.to_string_lossy(), query))
-        .collect::<Vec<_>>();
-    filtered.sort_by_cached_key(|entry| compute_score(&entry.relpath.to_string_lossy(), query));
-    filtered
-}
-
-/// Computes the similarity. Lower is more similar.
-fn compute_score(entry: &str, query: &str) -> u8 {
-    let mut score = u8::MAX;
-
-    if entry == query {
-        score -= 100;
-    }
-
-    if entry.starts_with(query) {
-        score -= 10;
-    }
-
-    score
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_compute_score() {
-        assert!(compute_score("abc", "abc") < compute_score("abcd", "abc"));
-        assert!(compute_score("abcd", "abc") < compute_score("axbxc", "abc"));
-        assert!(compute_score("abc", "a") < compute_score("abc", "b"));
+    fn fuzzy_match_ranks() {
+        let rank = |name: &str| Query::Fuzzy("abc").rank(Path::new(name));
+        assert_eq!(rank("abc"), Some(MatchRank::Full));
+        assert_eq!(rank("host/abc"), Some(MatchRank::Suffix));
+        assert_eq!(rank("abcd"), Some(MatchRank::Prefix));
+        assert_eq!(rank("axbxc"), Some(MatchRank::Subsequence));
+        assert_eq!(rank("acb"), None);
     }
 
     #[test]
     fn test_fuzzy_search() {
-        let backend = VCSBackend::GitBackend;
-        let repos = vec![
-            LocalRepository {
-                path: "/path/to/repo1".into(),
-                relpath: "repo1".into(),
-                backend,
-            },
-            LocalRepository {
-                path: "/path/to/foo/repo2".into(),
-                relpath: "foo/repo1".into(),
-                backend,
-            },
-            LocalRepository {
-                path: "/path/to/bar/repo3".into(),
-                relpath: "bar/repo3".into(),
-                backend,
-            },
-        ];
-
-        // Empty query returns all
-        assert_eq!(fuzzy_search(&repos, "").len(), 3);
-
-        // Exact match
-        let results = fuzzy_search(&repos, "repo3");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["repo1", "foo/repo1", "bar/repo3"] {
+            fs::create_dir_all(root.join(name).join(".git")).unwrap();
+        }
+        let search = |q| walk_repositories([root], Query::Fuzzy(q)).unwrap();
+        assert_eq!(search("").len(), 3);
+        let results = search("repo3");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].relpath, Path::new("bar/repo3"));
-
-        // Fuzzy match
-        let results = fuzzy_search(&repos, "r1");
-        assert_eq!(results.len(), 2);
-
-        // Correct order (relpath: "repo1" should be higher score than "foo/repo1")
-        let results = fuzzy_search(&repos, "repo1");
+        assert_eq!(search("r1").len(), 2);
+        let results = search("repo1");
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].relpath, Path::new("repo1"));
     }
@@ -389,7 +360,11 @@ mod tests {
         create_dir_all(hidden.join("secret/.git")).unwrap();
         create_dir_all(work.join("proj/.git")).unwrap();
 
-        let repos = walk_repositories([outer.as_path(), hidden.as_path(), work.as_path()]).unwrap();
+        let repos = walk_repositories(
+            [outer.as_path(), hidden.as_path(), work.as_path()],
+            Query::Exact(None),
+        )
+        .unwrap();
 
         let mut relpaths: Vec<&str> = repos.iter().map(|r| r.relpath.to_str().unwrap()).collect();
         relpaths.sort_unstable();
