@@ -50,6 +50,9 @@ then searches other configured roots for an existing clone.
 failed. The output of `update` is printed as one block per repository.
 Child commands use the selected checkout even when invoked from a Git hook
 that sets `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`.
+On Unix, commands started in a checkout receive its physical absolute
+path in `PWD`. The command and arguments after `each --` are passed
+directly to the OS, including non-UTF-8 filenames.
 `--exact` on `list`, `update` and `each` matches whole trailing path components
 such as `project`, `team/project` or `host/team/project`. The positional queries
 for `look` and `remove` support fuzzy matching. Local searches skip hidden

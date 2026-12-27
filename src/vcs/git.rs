@@ -1,5 +1,5 @@
 use super::VCSBackend;
-use crate::utils::{command, run_silently, run_with_work_dir};
+use crate::utils::{command_in_dir, run_silently, run_with_work_dir};
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs, io, path::Path};
 
@@ -25,14 +25,16 @@ pub fn from_str(url: &str, host: &str) -> Result<VCSBackend> {
 pub fn remove(path: &Path) -> Result<()> {
     // Git's worktree list can omit a damaged registration. Check the shared
     // registry itself before recursively removing a checkout and its history.
-    let output = command(&[
-        "git",
-        "--git-dir=.git",
-        "rev-parse",
-        "--git-path",
-        "worktrees",
-    ])
-    .current_dir(path)
+    let output = command_in_dir(
+        &[
+            "git",
+            "--git-dir=.git",
+            "rev-parse",
+            "--git-path",
+            "worktrees",
+        ],
+        path,
+    )?
     .output()
     .with_context(|| {
         format!(

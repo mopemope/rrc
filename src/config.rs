@@ -11,8 +11,6 @@ pub struct Config<'a> {
     pub repos: HashMap<String, RepositoryConfig>,
     pub look: bool,
     pub profile: Option<&'a str>,
-    pub each_cmd: Option<&'a Vec<&'a str>>,
-    pub dry_run: bool,
     pub hosts: HashMap<String, PathBuf>,
 }
 
@@ -38,15 +36,11 @@ impl Default for Config<'_> {
         repos.insert("default".to_owned(), repo_config);
         let profile = None;
         let look = false;
-        let each_cmd = None;
-        let dry_run = false;
         let hosts = HashMap::new();
         Self {
             repos,
             look,
             profile,
-            each_cmd,
-            dry_run,
             hosts,
         }
     }
