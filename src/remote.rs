@@ -41,10 +41,11 @@ fn parse_scp_like(s: &str) -> Option<(&str, &str)> {
 /// Normalizes a repository path: trims slashes and a single trailing `.git`.
 fn repo_path(raw_url: &str, path: &str) -> Result<String> {
     let path = path.trim_matches('/');
-    let path = path
-        .strip_suffix(".git")
-        .unwrap_or(path)
-        .trim_end_matches('/');
+    // A standalone .git names its parent repository's metadata, not a suffix.
+    if path.ends_with("/.git") {
+        bail!("invalid repository path in {raw_url}");
+    }
+    let path = path.strip_suffix(".git").unwrap_or(path);
     let valid = !path.is_empty()
         && !path.contains('\\')
         && !path
@@ -62,6 +63,19 @@ fn repo_path(raw_url: &str, path: &str) -> Result<String> {
 /// Splits `raw_url` into the url passed to the VCS, its host and repository path.
 fn split_url(raw_url: &str) -> Result<(String, String, String)> {
     let parse_url = |url: String| -> Result<(String, String, String)> {
+        // Url removes dot segments before exposing path(), while the VCS
+        // receives the original spelling. Reject ambiguous paths before lookup.
+        let address = url.split(['?', '#']).next().unwrap_or_default();
+        if address.contains('\\')
+            || address.trim_end_matches(' ').split('/').any(|part| {
+                matches!(
+                    part.to_ascii_lowercase().as_str(),
+                    "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+                )
+            })
+        {
+            bail!("invalid repository path in {raw_url}");
+        }
         let parsed = Url::parse(&url).with_context(|| format!("invalid url {raw_url}"))?;
         let host = parsed
             .host_str()
@@ -119,8 +133,17 @@ impl Remote {
                         );
                     }
                 }
+                // A file blocks this candidate, but a legacy host spelling
+                // or another configured root can still contain the checkout.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    break;
+                }
                 Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                 Err(e) => {
                     return Err(e)
                         .with_context(|| format!("failed to inspect {}", ancestor.display()));
@@ -152,7 +175,9 @@ impl Remote {
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
                 ) =>
             {
                 return Ok((path, None));
@@ -241,6 +266,16 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
         None => {
             let path = destination
                 .context("no default profile or matching host; select a profile with --profile")?;
+            // Defer a blocked destination until all eligible roots have been
+            // searched, but report it before probing the remote.
+            match fs::metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => {
+                    let meta =
+                        result.with_context(|| format!("failed to inspect {}", path.display()))?;
+                    anyhow::ensure!(meta.is_dir(), "not a directory: {}", path.display());
+                }
+            }
             let vcs = detect_vcs(&remote.url, &host)?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -348,6 +383,10 @@ mod tests {
             path_of("https://github.com/a/b.git/"),
             Path::new("github.com/a/b")
         );
+        assert_eq!(
+            path_of("https://github.com/org/.github.git?ref=/../#/."),
+            Path::new("github.com/org/.github")
+        );
         // Only a single `.git` suffix is removed.
         assert_eq!(
             path_of("https://github.com/a/b.git.git"),
@@ -361,6 +400,10 @@ mod tests {
             "https://github.com",
             "https://github.com/",
             "https://github.com/.git",
+            "https://github.com/org/.git",
+            "https://github.com/other/%2E%2e/org/repo",
+            "github.com/other/.%2E/org/repo",
+            r"https://github.com/org\repo",
             "host:../../etc",
             "host:./repo",
         ] {

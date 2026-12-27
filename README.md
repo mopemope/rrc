@@ -40,6 +40,11 @@ Options:
 
 Repositories can be given as `https://host/user/repo`, `ssh://...`,
 scp-like `[user@]host:user/repo`, `host/user/repo` or `user/repo` (GitHub).
+Use the repository path directly. `get` rejects `.`, `..` and standalone
+`.git` path components to avoid selecting a different checkout. A suffix
+such as `project.git` is accepted.
+When run without a profile, `get -u` checks the preferred destination first,
+then searches other configured roots for an existing clone.
 
 `update` and `each` run in parallel and exit with an error if any repository
 failed. The output of `update` is printed as one block per repository.
