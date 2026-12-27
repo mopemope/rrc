@@ -134,8 +134,12 @@ impl Env {
     }
 
     fn confirm_removal(&self, query: &str) -> Output {
+        self.confirm_removal_args(&["remove", query])
+    }
+
+    fn confirm_removal_args(&self, args: &[&str]) -> Output {
         let mut child = self
-            .command(&["remove", query])
+            .command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1436,4 +1440,146 @@ fn get_does_not_turn_a_dangling_marker_into_a_checkout() {
     let out = get_from_local_source(&env, "https://github.com/team/project.git");
     assert!(!out.status.success(), "{out:?}");
     assert!(!env.root.join("github.com").exists());
+}
+
+fn hg_store(path: &Path) -> PathBuf {
+    let hg = path.join(".hg");
+    fs::create_dir_all(hg.join("store")).unwrap();
+    fs::write(hg.join("requires"), b"share-safe\n").unwrap();
+    fs::write(hg.join("store/requires"), b"revlogv1\nstore\n").unwrap();
+    hg
+}
+
+#[test]
+fn remove_protects_mercurial_history_shared_across_profiles() {
+    for relative in [false, true] {
+        let env = Env::new();
+        let source = env.root.join("source");
+        let store = hg_store(&source);
+        let side = env.base.join("other/side");
+        let hg = side.join(".hg");
+        fs::create_dir_all(&hg).unwrap();
+        let (requirement, pointer) = if relative {
+            ("relshared", Path::new("../../../root/source/.hg"))
+        } else {
+            ("shared", store.as_path())
+        };
+        fs::write(hg.join("requires"), format!("share-safe\n{requirement}\n")).unwrap();
+        fs::write(
+            hg.join("sharedpath"),
+            pointer.as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            &env.config,
+            format!(
+                "[main]\nroot = {:?}\n[second]\nroot = {:?}\n",
+                env.root,
+                env.base.join("other")
+            ),
+        )
+        .unwrap();
+
+        let out = env.confirm_removal_args(&["remove", "--profile", "main", "source"]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("side"));
+        assert!(store.join("store/requires").is_file());
+        assert!(hg.join("sharedpath").is_file());
+
+        let out = env.confirm_removal("side");
+        assert!(out.status.success() && !side.exists(), "{out:?}");
+        assert!(store.is_dir());
+        let out = env.confirm_removal("source");
+        assert!(out.status.success() && !source.exists(), "{out:?}");
+    }
+}
+
+#[test]
+fn remove_refuses_an_empty_mercurial_marker() {
+    let env = Env::new();
+    let dir = env.root.join("notes");
+    fs::create_dir_all(dir.join(".hg")).unwrap();
+    fs::write(dir.join("keep"), "personal notes").unwrap();
+    let out = env.confirm_removal("notes");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(dir.join("keep").is_file());
+}
+
+#[test]
+fn remove_refuses_a_checkout_with_both_git_and_mercurial_history() {
+    let env = Env::new();
+    let dir = env.clone_repo("mixed");
+    let hg = hg_store(&dir);
+    let out = env.confirm_removal("mixed");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(dir.join(".git/objects").is_dir() && hg.join("store").is_dir());
+}
+
+#[test]
+fn remove_checks_hidden_mercurial_shares_and_ignores_unrelated_stale_paths() {
+    let env = Env::new();
+    let source = env.root.join("source");
+    let store = hg_store(&source);
+    let side = env.root.join(".hidden/side/.hg");
+    fs::create_dir_all(&side).unwrap();
+    fs::write(side.join("requires"), b"shared\n").unwrap();
+    let pointer = side.join("sharedpath");
+    fs::write(
+        &pointer,
+        [store.as_os_str().as_encoded_bytes(), b"\n"].concat(),
+    )
+    .unwrap();
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("side"));
+    assert!(store.is_dir());
+
+    fs::write(
+        pointer,
+        env.base.join("missing/.hg").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let out = env.confirm_removal("source");
+    assert!(out.status.success() && !source.exists(), "{out:?}");
+    assert!(side.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn relshared_uses_the_working_copy_path_even_for_symlinked_metadata() {
+    let env = Env::new();
+    let store = hg_store(&env.root.join("source"));
+    let side = env.root.join("side");
+    let metadata = env.base.join("metadata");
+    fs::create_dir(&side).unwrap();
+    fs::create_dir(&metadata).unwrap();
+    fs::write(metadata.join("requires"), b"relshared\nshare-safe\n").unwrap();
+    fs::write(metadata.join("sharedpath"), b"../../source/.hg").unwrap();
+    std::os::unix::fs::symlink(&metadata, side.join(".hg")).unwrap();
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(store.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_protects_the_link_to_a_shared_mercurial_store() {
+    let env = Env::new();
+    let store = hg_store(&env.base.join("external"));
+    let source = env.root.join("source");
+    fs::create_dir(&source).unwrap();
+    std::os::unix::fs::symlink(&store, source.join(".hg")).unwrap();
+    let alias = env.base.join("alias");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let side = env.root.join("side/.hg");
+    fs::create_dir_all(&side).unwrap();
+    fs::write(side.join("requires"), b"shared\n").unwrap();
+    fs::write(
+        side.join("sharedpath"),
+        alias.join(".hg").as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(alias.join(".hg/store").is_dir());
 }

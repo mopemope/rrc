@@ -27,7 +27,7 @@ impl VCSBackend {
 
     /// Removes the confirmed checkout. Let Git unregister linked worktrees
     /// and enforce its protections when another checkout shares the repository.
-    pub fn remove(&self, path: &Path) -> Result<()> {
+    pub fn remove<'a>(&self, path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> Result<()> {
         ensure!(
             detect_vcs_from_dir(path) == Some(*self),
             "repository marker changed at {}",
@@ -44,8 +44,13 @@ impl VCSBackend {
         }
         check_nested_checkouts(path)?;
         if matches!(self, Self::GitBackend) {
+            ensure!(
+                !path.join(hg::MARKER).is_dir(),
+                "refusing to remove {path:?} with both Git and Mercurial metadata"
+            );
             return git::remove(path);
         }
+        hg::check_removal(path, roots)?;
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))
     }
 
