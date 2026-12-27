@@ -31,11 +31,39 @@ pub fn command(cmd: &[impl AsRef<OsStr>]) -> Command {
     command
 }
 
-pub fn check_status(cmd: &[&str], status: ExitStatus) -> Result<()> {
+pub fn command_in_dir(cmd: &[impl AsRef<OsStr>], dir: impl AsRef<Path>) -> Result<Command> {
+    let mut child = command(cmd);
+    // current_dir changes the OS working directory but inherits the caller's
+    // PWD. Resolve relative roots and symlinks independently for each child.
+    #[cfg(unix)]
+    {
+        let physical = dir.as_ref().canonicalize()?;
+        child.current_dir(&physical).env("PWD", &physical);
+    }
+    #[cfg(not(unix))]
+    child.current_dir(dir);
+    Ok(child)
+}
+
+// Keep normal command output unchanged, but distinguish non-UTF-8 names
+// from paths that actually contain the Unicode replacement character.
+pub fn display_arg(arg: &OsStr) -> std::borrow::Cow<'_, str> {
+    match arg.to_str() {
+        Some(text) => text.into(),
+        None => format!("{arg:?}").into(),
+    }
+}
+
+pub fn check_status(cmd: &[impl AsRef<OsStr>], status: ExitStatus) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        bail!("`{}` failed ({status})", cmd.join(" "))
+        let display = cmd
+            .iter()
+            .map(|arg| display_arg(arg.as_ref()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        bail!("`{display}` failed ({status})")
     }
 }
 
@@ -50,18 +78,15 @@ pub fn run_silently(cmd: &[&str]) -> Result<bool> {
 }
 
 /// Runs `cmd` in `dir` with inherited standard streams. A non-zero exit status is an error.
-pub fn run_with_work_dir(cmd: &[&str], dir: impl AsRef<Path>) -> Result<()> {
-    let status = command(cmd).current_dir(dir).status()?;
+pub fn run_with_work_dir(cmd: &[impl AsRef<OsStr>], dir: impl AsRef<Path>) -> Result<()> {
+    let status = command_in_dir(cmd, dir)?.status()?;
     check_status(cmd, status)
 }
 
 /// Runs `cmd` in `dir` and captures its output, so that commands running in
 /// parallel do not interleave their output. Stdin is closed.
 pub fn output_with_work_dir(cmd: &[&str], dir: impl AsRef<Path>) -> Result<Output> {
-    Ok(command(cmd)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()?)
+    Ok(command_in_dir(cmd, dir)?.stdin(Stdio::null()).output()?)
 }
 
 /// Spawns an interactive shell (`$SHELL`, or `/bin/sh`) in `dir`.
@@ -70,7 +95,7 @@ pub fn chdir(dir: impl AsRef<Path>) -> Result<()> {
     let shell = env::var_os("SHELL")
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
-    command(&[shell]).current_dir(dir).status()?;
+    command_in_dir(&[shell], dir)?.status()?;
     Ok(())
 }
 

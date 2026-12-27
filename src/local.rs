@@ -1,9 +1,12 @@
 use crate::config::Config;
-use crate::utils::{chdir, confirm, expand_home, output_with_work_dir, run_with_work_dir};
+use crate::utils::{
+    chdir, confirm, display_arg, expand_home, output_with_work_dir, run_with_work_dir,
+};
 use crate::vcs::{VCSBackend, detect_vcs_from_dir};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -127,7 +130,7 @@ fn run_parallel(
             let _ = writeln!(
                 io::stderr().lock(),
                 "failed to {label} {}: {e:#}",
-                repo.path.display()
+                display_arg(repo.path.as_os_str())
             );
         }
     });
@@ -149,7 +152,7 @@ fn update_repository(repo: &LocalRepository) -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    writeln!(stdout, "update {}", repo.path.display())?;
+    writeln!(stdout, "update {}", display_arg(repo.path.as_os_str()))?;
     let output = output?;
     stdout.write_all(&output.stdout)?;
     stdout.flush()?;
@@ -207,17 +210,19 @@ pub fn remove(config: &Config<'_>, query: &str) -> Result<()> {
     })
 }
 
-pub fn each_exec(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
+pub fn each_exec(
+    config: &Config<'_>,
+    exact: Option<&str>,
+    cmd: &[OsString],
+    dry_run: bool,
+) -> Result<()> {
     each_repo(config, Query::Exact(exact), |repos| {
-        let Some(cmd) = config.each_cmd else {
-            return Ok(());
-        };
-        if config.dry_run {
+        if dry_run {
             for repo in repos {
                 writeln!(
                     io::stdout().lock(),
                     "{} : dry-run {:?} ",
-                    repo.path.display(),
+                    display_arg(repo.path.as_os_str()),
                     cmd
                 )?;
             }
@@ -229,7 +234,7 @@ pub fn each_exec(config: &Config<'_>, exact: Option<&str>) -> Result<()> {
                 writeln!(
                     io::stdout().lock(),
                     "{} : exec {:?} ",
-                    repo.path.display(),
+                    display_arg(repo.path.as_os_str()),
                     cmd
                 )?;
                 run_with_work_dir(cmd, &repo.path)

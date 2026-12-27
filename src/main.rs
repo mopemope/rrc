@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use log::debug;
 use std::{
     env,
+    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
 };
@@ -105,7 +106,7 @@ enum Commands {
 
         /// Run command
         #[arg(raw = true, required = true, value_name = "command")]
-        command: Vec<String>,
+        command: Vec<OsString>,
     },
 }
 
@@ -156,10 +157,7 @@ fn run() -> Result<()> {
             command,
         } => {
             config.profile = profile.as_deref();
-            config.dry_run = *dry_run;
-            let cmd: Vec<&str> = command.iter().map(String::as_str).collect();
-            config.each_cmd = Some(&cmd);
-            local::each_exec(&config, exact.as_deref())
+            local::each_exec(&config, exact.as_deref(), command, *dry_run)
         }
     }
 }

@@ -333,6 +333,10 @@ fn aliases_are_deduplicated_and_non_utf8_paths_are_preserved() {
 
     let other = env.root.join("r�");
     fs::create_dir_all(other.join(".git")).unwrap();
+    let preview = env.rrc(&["each", "--dry-run", "--", "true"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(stdout(&preview).contains(&format!("{repo:?} : dry-run")));
+    assert!(stdout(&preview).contains(&format!("{} : dry-run", other.display())));
     let out = env.rrc(&["remove", "r�"]);
     assert!(out.status.success(), "{out:?}");
     assert!(stdout(&out).lines().any(|line| line == format!("{repo:?}")));
@@ -805,4 +809,56 @@ fn remove_checks_marker_names_case_insensitively() {
     let out = env.confirm_removal("outer");
     assert!(!out.status.success(), "{out:?}");
     assert!(marker.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn each_sets_pwd_for_every_checkout_under_a_relative_symlink_root() {
+    let env = Env::new();
+    std::os::unix::fs::symlink(&env.root, env.base.join("alias")).unwrap();
+    fs::write(&env.config, "[default]\nroot = 'alias'\n").unwrap();
+    let repos = [env.root.join("a"), env.root.join("b")];
+    for repo in &repos {
+        fs::create_dir_all(repo.join(".git")).unwrap();
+    }
+    let out = env
+        .command(&["each", "--", "printenv", "PWD"])
+        .current_dir(&env.base)
+        .env("PWD", &env.base)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for repo in repos {
+        let physical = repo.canonicalize().unwrap();
+        assert!(
+            stdout(&out).lines().any(|line| Path::new(line) == physical),
+            "{out:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn each_forwards_native_arguments_without_loss() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let env = Env::new();
+    let repo = env.root.join("project");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let name = OsStr::from_bytes(b"notes-\xff");
+    let dry_run = env
+        .command(&["each", "--dry-run", "--", "touch"])
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    assert!(!repo.join(name).exists());
+    let out = env
+        .command(&["each", "--", "touch"])
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(repo.join(name).is_file());
+    assert!(!repo.join("notes-�").exists());
 }
