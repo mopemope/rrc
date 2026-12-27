@@ -13,6 +13,38 @@ pub const MARKER: &str = ".git";
 pub const CLONE_CMD: &[&str] = &["git", "clone"];
 pub const UPDATE_CMD: &[&str] = &["git", "--git-dir=.git", "pull", "--ff-only"];
 
+fn is_metadata_file(path: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result.with_context(|| format!("failed to inspect {path:?}"))?,
+    };
+    Ok(meta.is_file() || meta.is_symlink())
+}
+
+/// Bare repositories and separate Git directories have no enclosing
+/// checkout marker. Protect their layout without relying on a .git suffix
+/// or running Git in every directory. An unborn branch still has a HEAD.
+pub(super) fn has_repository_layout(dir: &Path) -> Result<bool> {
+    if !is_metadata_file(&dir.join("HEAD"))? {
+        return Ok(false);
+    }
+    // A common directory can hold both objects and refs elsewhere.
+    if is_metadata_file(&dir.join("commondir"))? {
+        return Ok(true);
+    }
+    for name in ["objects", "refs"] {
+        let path = dir.join(name);
+        let meta = match fs::metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result.with_context(|| format!("failed to inspect {path:?}"))?,
+        };
+        if !meta.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn from_str(url: &str, host: &str) -> Result<VCSBackend> {
     if KNOWN_HOSTS.contains(&host) || url.ends_with(".git") {
         return Ok(VCSBackend::GitBackend);

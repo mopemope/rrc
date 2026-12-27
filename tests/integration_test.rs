@@ -1796,3 +1796,104 @@ fn remove_protects_a_profile_alias_used_by_a_shared_clone() {
     assert!(out.status.success() && !alias.exists(), "{out:?}");
     git(&side, &["cat-file", "-e", "HEAD^{commit}"]);
 }
+
+#[test]
+fn remove_preserves_nested_bare_repositories_even_under_git_metadata() {
+    for nested in [".hidden/archive", ".git/hooks/archive.git"] {
+        let env = Env::new();
+        let outer = env.clone_repo("outer");
+        git(&outer, &["clone", "--bare", ".", nested]);
+        let archive = outer.join(nested);
+        let out = env.confirm_removal("outer");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("archive"));
+        git(&archive, &["cat-file", "-e", "HEAD^{commit}"]);
+    }
+}
+
+#[test]
+fn remove_preserves_bare_repositories_inside_mercurial_checkouts() {
+    let env = Env::new();
+    let outer = env.root.join("outer");
+    hg_store(&outer);
+    git(&outer, &["init", "--bare", "archive"]);
+    let out = env.confirm_removal("outer");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(outer.join("archive/HEAD").is_file());
+}
+
+#[test]
+fn remove_protects_objects_used_by_bare_clones_across_profiles() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    let mirror = env.base.join("backups/.hidden/mirror");
+    git(
+        &env.base,
+        &[
+            "clone",
+            "--bare",
+            "--shared",
+            source.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        &env.config,
+        format!(
+            "[main]\nroot = {:?}\n[backups]\nroot = {:?}\n",
+            env.root,
+            env.base.join("backups")
+        ),
+    )
+    .unwrap();
+    let out = env.confirm_removal_args(&["remove", "--profile", "main", "source"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mirror"));
+    git(&mirror, &["cat-file", "-e", "HEAD^{commit}"]);
+
+    git(&mirror, &["repack", "-a", "-d"]);
+    fs::remove_file(mirror.join("objects/info/alternates")).unwrap();
+    let out = env.confirm_removal("source");
+    assert!(out.status.success() && !source.exists(), "{out:?}");
+    git(&mirror, &["cat-file", "-e", "HEAD^{commit}"]);
+}
+
+#[test]
+fn get_refuses_to_clone_inside_a_bare_git_repository() {
+    let env = Env::new();
+    git(&env.root, &["init", "--bare", "github.com/team"]);
+    let out = get_from_local_source(&env, "https://github.com/team/refs/heads/project.git");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!env.root.join("github.com/team/refs/heads/project").exists());
+}
+
+#[test]
+fn ordinary_head_files_and_dot_git_suffixes_are_not_repositories() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    fs::create_dir_all(outer.join("docs.git/objects")).unwrap();
+    fs::write(outer.join("docs.git/HEAD"), "title").unwrap();
+    fs::create_dir_all(outer.join("assets/refs")).unwrap();
+    fs::create_dir_all(outer.join("assets/objects")).unwrap();
+    let out = env.confirm_removal("outer");
+    assert!(out.status.success() && !outer.exists(), "{out:?}");
+}
+
+#[test]
+fn remove_checks_bare_git_dependencies_with_an_external_common_directory() {
+    let env = Env::new();
+    let source = env.clone_repo("source");
+    git(
+        &env.base,
+        &["clone", "--bare", "--shared", "root/source", "common.git"],
+    );
+    let mirror = env.root.join("mirror");
+    fs::create_dir(&mirror).unwrap();
+    fs::copy(env.base.join("common.git/HEAD"), mirror.join("HEAD")).unwrap();
+    fs::write(mirror.join("commondir"), "../../common.git\n").unwrap();
+    git(&mirror, &["cat-file", "-e", "HEAD^{commit}"]);
+    let out = env.confirm_removal("source");
+    assert!(!out.status.success() && source.exists(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mirror"));
+    git(&mirror, &["cat-file", "-e", "HEAD^{commit}"]);
+}

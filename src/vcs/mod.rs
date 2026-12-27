@@ -51,7 +51,6 @@ impl VCSBackend {
             let removed = fs::remove_file(path);
             return removed.with_context(|| format!("failed to unlink {}", path.display()));
         }
-        check_nested_checkouts(path)?;
         if matches!(self, Self::GitBackend) {
             ensure!(
                 !path.join(hg::MARKER).is_dir(),
@@ -60,7 +59,10 @@ impl VCSBackend {
         } else {
             hg::verify_checkout(path)?;
         }
+        // Report the borrowing checkout before a separate Git directory
+        // inside the selected tree is identified as nested storage.
         check_dependencies(&path.canonicalize()?, roots)?;
+        check_nested_checkouts(path)?;
         if matches!(self, Self::GitBackend) {
             return git::remove(path);
         }
@@ -121,6 +123,10 @@ fn is_checkout_marker(path: &Path, kind: fs::FileType) -> Result<bool> {
 }
 
 pub fn check_clone_parent(dir: &Path) -> Result<()> {
+    ensure!(
+        !git::has_repository_layout(dir)?,
+        "cannot clone inside Git metadata at {dir:?}"
+    );
     for name in [git::MARKER, hg::MARKER] {
         let path = dir.join(name);
         let meta = match fs::symlink_metadata(&path) {
@@ -138,6 +144,7 @@ pub fn check_clone_parent(dir: &Path) -> Result<()> {
 // Discovery prunes at the first checkout. Recursive removal would also
 // delete any unlisted checkouts below it, including those in hidden dirs.
 fn check_nested_checkouts(root: &Path) -> Result<()> {
+    let own_git = root.join(git::MARKER);
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         let entries =
@@ -146,6 +153,12 @@ fn check_nested_checkouts(root: &Path) -> Result<()> {
             let entry = entry?;
             let name = entry.file_name();
             let kind = entry.file_type()?;
+            if name.eq_ignore_ascii_case("HEAD") && dir != own_git {
+                ensure!(
+                    !git::has_repository_layout(&dir)?,
+                    "cannot remove {root:?}: Git repository at {dir:?}"
+                );
+            }
             // Exempt the checkout's own markers, but still inspect their
             // contents (e.g. a separate checkout under .git/hooks).
             if dir != root && is_vcs_marker(&name) {
@@ -185,6 +198,9 @@ fn check_dependencies<'a>(source: &Path, roots: impl IntoIterator<Item = &'a Pat
             let entry = entry?;
             let name = entry.file_name();
             let kind = entry.file_type()?;
+            if name.eq_ignore_ascii_case("HEAD") && git::has_repository_layout(&dir)? {
+                git::check_dependency(&dir, source)?;
+            }
             if name.eq_ignore_ascii_case(git::MARKER) {
                 git::check_dependency(&entry.path(), source)?;
             } else if name.eq_ignore_ascii_case(hg::MARKER) {
