@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::utils::{chdir, expand_home};
-use crate::vcs::{VCSBackend, detect_vcs, detect_vcs_from_dir};
-use anyhow::{Context, Result, bail};
+use crate::vcs::{VCSBackend, check_clone_parent, detect_vcs, detect_vcs_from_dir, is_vcs_marker};
+use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -50,7 +50,7 @@ fn repo_path(raw_url: &str, path: &str) -> Result<String> {
         && !path.contains('\\')
         && !path
             .split('/')
-            .any(|part| matches!(part, "." | ".git" | ".hg"))
+            .any(|part| part == "." || is_vcs_marker(part.as_ref()))
         && Path::new(path)
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
@@ -105,7 +105,8 @@ fn split_url(raw_url: &str) -> Result<(String, String, String)> {
 impl Remote {
     fn parse(raw_url: &str) -> Result<Self> {
         let (url, host, path) = split_url(raw_url)?;
-        if Path::new(&host).file_name() != Some(host.as_ref())
+        if is_vcs_marker(host.as_ref())
+            || Path::new(&host).file_name() != Some(host.as_ref())
             || host.contains('\\')
             || raw_url.starts_with('-')
             || url.contains(char::is_control)
@@ -156,22 +157,21 @@ impl Remote {
     /// Before host normalization, SSH URLs could leave a mixed-case directory
     /// on a case-sensitive filesystem. Check for an actual clone before reuse.
     fn locate(&self, root: &Path) -> Result<(PathBuf, Option<VCSBackend>)> {
-        let root = expand_home(root).context("failed to expand home")?;
         let normalized = self.host.to_ascii_lowercase();
         if self.host != normalized && root.join(&self.host).join(&self.path).is_dir() {
             // An existing clone at the original SSH spelling takes precedence:
             // older releases could manage both spellings as separate worktrees.
-            let original = self.checked_path(&root, self.host.as_ref())?;
+            let original = self.checked_path(root, self.host.as_ref())?;
             if let Some(vcs) = detect_vcs_from_dir(&original) {
                 return Ok((original, Some(vcs)));
             }
         }
         let host = OsStr::new(&normalized);
-        let path = self.checked_path(&root, host)?;
+        let path = self.checked_path(root, host)?;
         if let Some(vcs) = detect_vcs_from_dir(&path) {
             return Ok((path, Some(vcs)));
         }
-        let entries = match fs::read_dir(&root) {
+        let entries = match fs::read_dir(root) {
             Err(e)
                 if matches!(
                     e.kind(),
@@ -192,10 +192,10 @@ impl Remote {
                 && name.eq_ignore_ascii_case(host)
                 && entry.path().join(&self.path).is_dir()
             {
-                let candidate = self.checked_path(&root, &name)?;
+                let candidate = self.checked_path(root, &name)?;
                 if let Some(vcs) = detect_vcs_from_dir(&candidate) {
                     if let Some((other, _)) = &found {
-                        anyhow::ensure!(
+                        ensure!(
                             other.canonicalize()? == candidate.canonicalize()?,
                             "ambiguous host directories for {} under {}",
                             self.host,
@@ -212,6 +212,48 @@ impl Remote {
             None => (path, None),
         })
     }
+}
+
+/// Local discovery stops at the first checkout. Check physical ancestors
+/// before creating any directories, including when an alias skips a checkout root.
+fn check_clone_destination(root: &Path, path: &Path) -> Result<()> {
+    let mut existing = path;
+    let physical = loop {
+        match existing.canonicalize() {
+            Ok(dir) => break dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if existing == root {
+                    // Creating "missing/.." could make this path resolve to
+                    // a checkout we cannot see yet. Allow resolved parents.
+                    if let Some(parent) = root.ancestors().find(|p| p.ends_with("..")) {
+                        parent
+                            .canonicalize()
+                            .with_context(|| format!("unresolved parent in clone root {root:?}"))?;
+                    }
+                    return Ok(());
+                }
+                existing = existing
+                    .parent()
+                    .context("missing clone destination parent")?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("failed to resolve {existing:?}")),
+        }
+    };
+    let root = root.canonicalize()?;
+    let relative = physical
+        .strip_prefix(&root)
+        .context("clone destination leaves the configured root")?;
+    ensure!(
+        !relative.iter().any(is_vcs_marker),
+        "cannot clone into VCS metadata at {physical:?}"
+    );
+    for dir in physical.ancestors() {
+        check_clone_parent(dir)?;
+        if dir == root {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Reuse the clone at the configured destination first. An unscoped update
@@ -243,12 +285,13 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
     let mut destination = None;
     let mut existing: Option<(VCSBackend, PathBuf)> = None;
     for root in roots {
-        let (path, vcs) = remote.locate(root)?;
+        let expanded = expand_home(root).context("failed to expand home")?;
+        let (path, vcs) = remote.locate(&expanded)?;
         if let Some(vcs) = vcs {
             // The preferred root is first and authoritative. Other roots
             // have equal priority, even when their paths sort differently.
             if let Some((_, other)) = &existing {
-                anyhow::ensure!(
+                ensure!(
                     other.canonicalize()? == path.canonicalize()?,
                     "multiple checkouts at {other:?} and {path:?}; select a profile with --profile"
                 );
@@ -261,7 +304,7 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
             continue;
         }
         if Some(root) == preferred {
-            destination = Some(path);
+            destination = Some((expanded, path));
         }
     }
 
@@ -276,7 +319,7 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
             path
         }
         None => {
-            let path = destination
+            let (root, path) = destination
                 .context("no default profile or matching host; select a profile with --profile")?;
             // Defer a blocked destination until all eligible roots have been
             // searched, but report it before probing the remote.
@@ -285,9 +328,10 @@ pub fn get(config: &Config<'_>, raw_url: &str, update: bool) -> Result<()> {
                 result => {
                     let meta =
                         result.with_context(|| format!("failed to inspect {}", path.display()))?;
-                    anyhow::ensure!(meta.is_dir(), "not a directory: {}", path.display());
+                    ensure!(meta.is_dir(), "not a directory: {}", path.display());
                 }
             }
+            check_clone_destination(&root, &path)?;
             let vcs = detect_vcs(&remote.url, &host)?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)

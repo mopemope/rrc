@@ -1301,3 +1301,139 @@ fn empty_exact_filters_still_select_nothing() {
     assert!(!repo.join(".git/FETCH_HEAD").exists());
     assert!(!repo.join("ran").exists());
 }
+
+/// Exercise the real clone path without contacting a network host.
+fn get_from_local_source(env: &Env, url: &str) -> Output {
+    let source = env.base.join("source.git");
+    if !source.exists() {
+        git(&env.base, &["init", "--bare", "-q", "source.git"]);
+    }
+    env.command(&["get", url])
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", source.display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", url)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn get_does_not_create_a_repository_marker_from_the_remote_name() {
+    let env = Env::new();
+    let existing = env.clone_repo("existing");
+    for url in [
+        "https://.hg/team/repo.git",
+        "git@.git:team/repo.git",
+        "https://github.com/team/.GiT/repo.git",
+        "https://github.com/team/.HG.git",
+    ] {
+        let out = get_from_local_source(&env, url);
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{url}: {out:?}"
+        );
+    }
+    let list = env.rrc(&["list"]);
+    assert_eq!(stdout(&list).trim(), existing.to_str().unwrap());
+    assert!(!env.root.join("github.com").exists());
+}
+
+#[test]
+fn get_does_not_create_a_checkout_that_local_search_would_prune() {
+    let env = Env::new();
+    let outer = env.clone_repo("github.com/team/outer");
+    let out = get_from_local_source(&env, "https://github.com/team/outer/vendor/inner.git");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!outer.join("vendor").exists());
+
+    let hg = env.root.join("github.com/team/hg");
+    fs::create_dir_all(hg.join(".hg")).unwrap();
+    let out = get_from_local_source(&env, "https://github.com/team/hg/inner.git");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!hg.join("inner").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn get_checks_the_physical_clone_destination_under_a_symlink() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let subdir = outer.join("vendor");
+    fs::create_dir(&subdir).unwrap();
+    std::os::unix::fs::symlink(&subdir, env.root.join("github.com")).unwrap();
+    let out = get_from_local_source(&env, "https://github.com/team/inner.git");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!subdir.join("team").exists());
+}
+
+#[test]
+fn get_still_clones_into_a_new_profile_root_and_accepts_dot_names() {
+    let env = Env::new();
+    let root = env.base.join("new/root");
+    fs::write(&env.config, format!("[default]\nroot = {root:?}\n")).unwrap();
+    for name in ["project", ".github"] {
+        let out = get_from_local_source(&env, &format!("https://github.com/team/{name}.git"));
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            root.join("github.com/team")
+                .join(name)
+                .join(".git")
+                .is_dir()
+        );
+    }
+}
+
+#[test]
+fn get_update_can_reuse_a_clone_when_the_preferred_root_is_a_checkout() {
+    let env = Env::new();
+    let preferred = env.clone_repo("preferred");
+    let old = env.clone_repo("old/github.com/team/project");
+    fs::write(
+        &env.config,
+        format!(
+            "[default]\nroot = {preferred:?}\n[old]\nroot = {:?}\n",
+            env.root.join("old")
+        ),
+    )
+    .unwrap();
+    let out = get_from_local_source(&env, "https://github.com/team/project.git");
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!preferred.join("github.com").exists());
+
+    let out = env.rrc(&["get", "-u", "team/project"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(old.join(".git/FETCH_HEAD").exists());
+    assert!(!preferred.join("github.com").exists());
+}
+
+#[test]
+fn get_checks_parent_components_before_creating_a_missing_root() {
+    let env = Env::new();
+    let outer = env.clone_repo("outer");
+    let configure = |root: &Path| {
+        fs::write(&env.config, format!("[default]\nroot = {root:?}\n")).unwrap();
+    };
+    configure(&outer.join("missing/.."));
+    let out = get_from_local_source(&env, "https://github.com/team/project.git");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!outer.join("missing").exists());
+    assert!(!outer.join("github.com").exists());
+
+    configure(&outer.join("../new"));
+    let out = get_from_local_source(&env, "https://github.com/team/project.git");
+    assert!(out.status.success(), "{out:?}");
+    assert!(env.root.join("new/github.com/team/project/.git").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn get_does_not_turn_a_dangling_marker_into_a_checkout() {
+    let env = Env::new();
+    std::os::unix::fs::symlink("github.com", env.root.join(".git")).unwrap();
+    let out = get_from_local_source(&env, "https://github.com/team/project.git");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!env.root.join("github.com").exists());
+}
