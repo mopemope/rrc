@@ -87,8 +87,15 @@ checkout, including initialized Git submodules and checkouts in hidden
 directories. The check also covers metadata directories, treats marker
 names case-insensitively and preserves symlinks named `.git` or `.hg`.
 Move or remove nested checkouts separately first.
-When Git
-worktrees share a repository, Git handles removal. A linked worktree must be
+For Mercurial, `remove` checks all configured roots for working copies
+that use the selected repository through `hg share`, even with `--profile`.
+Remove or unshare dependent copies first. This scan includes hidden and
+nested working copies, skips VCS metadata directories and does not follow
+directory links below a root. Shares outside these roots are not detected.
+An empty `.hg` directory alone is insufficient for removal. A checkout with
+both Git and Mercurial metadata must be handled manually.
+
+When Git worktrees share a repository, Git handles removal. A linked worktree must be
 clean and unlocked, and the main checkout can be removed after its linked
 worktrees have been removed. If a profile points directly to a checkout, its
 directory name can be used as the query. Removing a profile root that is a

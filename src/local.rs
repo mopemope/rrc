@@ -235,7 +235,7 @@ pub fn remove(config: &Config<'_>, query: &str) -> Result<()> {
             }
             writeln!(io::stdout().lock(), "{path:?}")?;
             if confirm("do you want to remove this? [y/N]", false)? {
-                repo.backend.remove(&path)?;
+                repo.backend.remove(&path, config.roots())?;
                 writeln!(io::stdout().lock(), "removed {path:?}")?;
             }
             writeln!(io::stdout().lock())?;
