@@ -1,3 +1,6 @@
+mod dependencies;
+pub(super) use dependencies::check_dependency;
+
 use super::VCSBackend;
 use crate::utils::{command_in_dir, run_silently, run_with_work_dir};
 use anyhow::{Context, Result, bail, ensure};

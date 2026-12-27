@@ -1,7 +1,7 @@
 mod git;
 mod hg;
 
-use crate::utils::{check_status, command, run_with_work_dir};
+use crate::utils::{check_status, command, expand_home, run_with_work_dir};
 use anyhow::{Context, Result, ensure, format_err};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -36,6 +36,15 @@ impl VCSBackend {
         // An explicitly configured root may itself be a directory symlink.
         // Remove the confirmed link, leaving the checkout it points to intact.
         if fs::symlink_metadata(path)?.is_symlink() {
+            // Git can record the spelling of a link in an alternates file.
+            // Resolve only its parent so references to the target remain valid.
+            let link = path
+                .parent()
+                .context("missing link parent")?
+                .join(".")
+                .canonicalize()?
+                .join(path.file_name().context("missing link name")?);
+            check_dependencies(&link, roots)?;
             #[cfg(windows)]
             let removed = fs::remove_dir(path);
             #[cfg(not(windows))]
@@ -48,9 +57,13 @@ impl VCSBackend {
                 !path.join(hg::MARKER).is_dir(),
                 "refusing to remove {path:?} with both Git and Mercurial metadata"
             );
+        } else {
+            hg::verify_checkout(path)?;
+        }
+        check_dependencies(&path.canonicalize()?, roots)?;
+        if matches!(self, Self::GitBackend) {
             return git::remove(path);
         }
-        hg::check_removal(path, roots)?;
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))
     }
 
@@ -142,6 +155,43 @@ fn check_nested_checkouts(root: &Path) -> Result<()> {
                 );
             } else if kind.is_dir() {
                 // DirEntry::file_type does not follow symlinks.
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+// Only the borrower may record a shared history. A profile filter limits
+// deletion candidates, not the search for dependent working copies.
+fn check_dependencies<'a>(source: &Path, roots: impl IntoIterator<Item = &'a Path>) -> Result<()> {
+    let mut pending = Vec::new();
+    for root in roots {
+        let root = expand_home(root).context("failed to expand repository root")?;
+        match root.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => pending.push(result.with_context(|| format!("failed to resolve {root:?}"))?),
+        }
+    }
+    pending.sort_unstable();
+    pending.dedup();
+    // Include hidden and nested working copies, but never descend into
+    // metadata or follow directory links beneath a configured root.
+    while let Some(dir) = pending.pop() {
+        if dir.starts_with(source) {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).with_context(|| format!("failed to inspect {dir:?}"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            if name.eq_ignore_ascii_case(git::MARKER) {
+                git::check_dependency(&entry.path(), source)?;
+            } else if name.eq_ignore_ascii_case(hg::MARKER) {
+                if kind.is_dir() || kind.is_symlink() {
+                    hg::check_dependency(&entry.path(), source)?;
+                }
+            } else if kind.is_dir() {
                 pending.push(entry.path());
             }
         }
